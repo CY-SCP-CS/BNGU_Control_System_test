@@ -9,6 +9,7 @@
 
 
 #define M3508_SEND_ID 0x1FF
+#define ARMORED_C620_CURRENT_A_PER_LSB (20.0f / 16384.0f)
 
 #define MOTOR_DRIVE_FL_FEEDBACKID 0x208  //前左，电机 ID 8
 #define MOTOR_DRIVE_RL_FEEDBACKID 0x206  //后左，电机 ID 6
@@ -41,4 +42,9 @@
 #define DM_JOINT_LENGTH 136.0f  // 关节转轴与轮轴之间的垂直轴间距，mm；不是电机轴向安装距离
 
 #define GRAVITY_ARMORED 100    //先乱给一个100N重力
+
+/* 滑轨模块M3508信息 */
+#define EXTENSION_MOTOR_L_FEEDBACK_ID 0x201U  //现在id不知道多少，乱给的
+#define EXTENSION_MOTOR_R_FEEDBACK_ID 0x202U
+
 #endif // BNGU_CONTROL_SYSTEM_ARMORED_CFG_H
