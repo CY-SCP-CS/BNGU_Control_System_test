@@ -3,6 +3,7 @@
  * @brief   重装底盘状态机、目标生成及关节与麦轮协调控制。
  */
 #include "app_Armored_ctrl.h"
+#include "App/Armored/chassis/app_Armored_cmd.h"
 #include "drv_imu.h"
 #include "Drv/Drv_dbus/drv_dbus.h"
 #include "Drv/Drv_game_controller/drv_game_controller.h"
@@ -10,6 +11,9 @@
 #include "App/Armored/chassis/app_Armored_joint.h"
 #include "App/Armored/chassis/app_Armored_mecanum.h"
 #include "App/Armored/Armored_cfg.h"
+#include "App/Armored/chassis/app_Armored_super_cap.h"
+#include "App/Armored/chassis/app_Armored_keymap.h"
+#include "Bsp/bsp_tim.h"
 #include "Lib/Lib_math/lib_math.h"
 #include "drv_vofa.h"
 
@@ -95,6 +99,12 @@ typedef struct {
     uint8_t step_started;     // 当前步骤的平滑请求是否已成功提交
 } normal_mit_control_t;
 
+/* 按键盘的斜坡速度管理 */
+typedef struct {
+    float vx;  // 斜坡输出的前向速度，m/s
+    float vy;  // 斜坡输出的左向速度，m/s
+} armored_speed_ramp_t;
+
 /** 上层控制状态及公共目标。 */
 typedef struct {
     armored_behavior_t behavior; // 当前执行 NORMAL 或 ACTION
@@ -107,6 +117,8 @@ typedef struct {
     float target_vx;             // m/s
     float target_vy;             // m/s
     float target_wz;             // rad/s
+    armored_speed_ramp_t speed_ramp; //斜坡速度管理实例
+
 
     normal_vmc_control_t normal_vmc;
     normal_mit_control_t normal_mit;
@@ -116,23 +128,13 @@ typedef struct {
 } armored_ctrl_t;
 
 static armored_ctrl_t s_ctrl; //总状态机实例
+static armored_cmd_t s_cmd;   //接收键盘映射的底盘命令意图
 static drv_imu_t *s_imu;
 static float s_imu_elapsed_s;
 static uint8_t s_imu_ready;
 static drv_game_controller_buttons_t game_ctrler;
 static const drv_dbus_data_t *dbus;
-volatile drv_power_data_t s_power_rx;
 
-static void armored_power_can_rx(uint32_t std_id, uint8_t *data, uint8_t len)
-{
-    if (std_id != DRV_POWER_CAN_ID || !data || len != 8U) {
-        return;
-    }
-
-    drv_power_data_t decoded;
-    drv_power_solve(data, &decoded);
-    s_power_rx = decoded;
-}
 
 static void armored_ahrs_init(drv_imu_t *imu)
 {
@@ -208,7 +210,7 @@ static void normal_mit_steps_init(void)
 
 static inline void normal_mit_steps_init2(void)
 {
-    // 第二套标定角度按照片顺序配置，关节顺序为 FL、RL、FR、RR，单位 rad。
+    // 第二套标定角度按照片顺序配置，关节顺序为 FL、RL、FR、RR，单位 rad(倒车入库版)。
     s_ctrl.normal_mit = (normal_mit_control_t){
         .steps = {
             [NORMAL_MIT_FRONT_LIFT] = {
@@ -238,12 +240,12 @@ void app_armored_ctrl_init(drv_imu_t *imu)
 {
     if (!imu) {return;}
     armored_ahrs_init(imu);
-    drv_power_port_can_init(&hcan2, DRV_POWER_CAN_ID, armored_power_can_rx);
     dbus = NULL;
     drv_dbus_port_init();
     drv_game_controller_uart_init(&huart1);
     joint_motor_init();
     mecnum_init();
+    app_armored_super_cap_init();
     s_ctrl.behavior = ARMORED_NORMAL;
     s_ctrl.normal_mode.joint_mode = JOINT_MODE_VMC;
     s_ctrl.normal_mode.vmc_state = JOINT_VMC_REST;
@@ -397,6 +399,27 @@ void normal_MIT_state_execute(uint8_t count)
         step->target_pos[2], step->target_pos[3]);
 }
 
+/** 速度斜坡目标每拍更新 */
+static void armored_speed_ramp_update(float dt)
+{
+    const float accel_limit = 3.0f;  // 测试用加速度上限，m/s²
+    const float max_step = accel_limit * dt;
+
+    const float dx = s_ctrl.target_vx - s_ctrl.speed_ramp.vx;
+    const float dy = s_ctrl.target_vy - s_ctrl.speed_ramp.vy;
+    const float distance = sqrtf(dx * dx + dy * dy);
+
+    if (distance <= max_step) {
+        s_ctrl.speed_ramp.vx = s_ctrl.target_vx;
+        s_ctrl.speed_ramp.vy = s_ctrl.target_vy;
+        return;
+    }
+
+    const float scale = max_step / distance;
+    s_ctrl.speed_ramp.vx += dx * scale;
+    s_ctrl.speed_ramp.vy += dy * scale;
+}
+
 void app_armored_ctrl_1khz(void)
 {
     armored_ahrs_update(0.001f);
@@ -429,7 +452,8 @@ volatile armored_ctrl_temp_t armored_ctrl_temp = {
 #define ARMORED_TEMP_WHEEL_MONITOR 0
 #define ARMORED_TEMP_WHEEL_DBUS 1
 #define ARMORED_TEMP_WHEEL_GAMEPAD 2
-#define ARMORED_TEMP_WHEEL_SOURCE ARMORED_TEMP_WHEEL_GAMEPAD
+#define ARMORED_TEMP_WHEEL_DBUS_KEYBROAD 3
+#define ARMORED_TEMP_WHEEL_SOURCE ARMORED_TEMP_WHEEL_DBUS
 #define ARMORED_TEMP_DBUS_LINEAR_MAX 3.0f  // m/s
 #define ARMORED_TEMP_DBUS_ANGULAR_MAX 2.0f // rad/s
 #define ARMORED_TEMP_DBUS_DEADZONE 15.0f   // 摇杆原始值
@@ -446,14 +470,13 @@ static temp_mit_mode_t s_temp_mit_mode;
 
 void app_armored_ctrl_init_temp(drv_imu_t *imu)
 {
+
     armored_ahrs_init(imu);
-    drv_power_port_can_init(&hcan2, DRV_POWER_CAN_ID, armored_power_can_rx);
-    if (ARMORED_TEMP_WHEEL_SOURCE == ARMORED_TEMP_WHEEL_DBUS) {
-        drv_dbus_port_init();
-    }
+    drv_dbus_port_init();
     drv_game_controller_uart_init(&huart1);
     mecnum_init();
     joint_motor_init();
+    app_armored_super_cap_init();
     if (ARMORED_TEMP_MIT_MOVE_DURATION_S == 0.0f) {
         (void)joint_motor_MIT_mode_enter();
     }
@@ -510,11 +533,79 @@ static void armored_mit_ctrl_temp(uint8_t count, dm_joint_motor *const joints[4]
     (void)joint_motor_MIT_mode_ctrl(count, mask, targets[0], targets[1], targets[2], targets[3]);
 }
 
-void app_armored_ctrl_vofa_send_temp(void)
+// void app_armored_ctrl_vofa_send_power_model_temp(void)
+// {
+//     static uint32_t previous_sample_us;
+//     static uint64_t elapsed_us;
+//     static uint8_t has_previous_sample;
+//
+//     const M3508_wheel_drive *const wheels[4] = {
+//         &MOTOR_DRIVE_FL, &MOTOR_DRIVE_RL, &MOTOR_DRIVE_FR, &MOTOR_DRIVE_RR
+//     };
+//     struct {
+//         int16_t submitted_current;
+//         int16_t speed_rpm;
+//         int16_t feedback_current;
+//         uint32_t feedback_rx_us;
+//         uint8_t has_feedback;
+//     } wheel_samples[4];
+//
+//     const uint32_t irq_state = __get_PRIMASK();
+//     __disable_irq();
+//     const uint32_t now_us = bsp_tim_get_tick_us();
+//     const armored_power_meter_sample_t power = s_power_meter1;
+//     const uint32_t command_tx_us = sendcurrent_tx_us;
+//     const uint8_t has_command = has_send_current;
+// #if DRV_VOFA_CHANNEL_COUNT >= 22U
+//     const armored_wheel_power_sample_t estimate = armored_submitted_wheel_power;
+// #endif
+//     for (unsigned int i = 0; i < 4U; ++i) {
+//         wheel_samples[i].submitted_current = wheels[i]->submitted_current;
+//         wheel_samples[i].speed_rpm = wheels[i]->motor_data.speed;
+//         wheel_samples[i].feedback_current = wheels[i]->motor_data.current;
+//         wheel_samples[i].feedback_rx_us = wheels[i]->feedback_rx_us;
+//         wheel_samples[i].has_feedback = wheels[i]->has_feedback;
+//     }
+//     __set_PRIMASK(irq_state);
+//
+//     // 累加相邻采样的无符号时间差，TIM2 回绕时仍能连续记录。
+//     if (has_previous_sample) {
+//         elapsed_us += (uint32_t)(now_us - previous_sample_us);
+//     }
+//     previous_sample_us = now_us;
+//     has_previous_sample = 1U;
+//
+//     float data[DRV_VOFA_CHANNEL_COUNT] = {
+//         [0] = power.data.power, // 电池侧功率，W
+//         [13] = (float)elapsed_us / 1000.0f, // 相对首帧的时间，ms
+//         [14] = has_command ? (float)(uint32_t)(now_us - command_tx_us) : -1.0f,
+//         [19] = power.has_feedback ? (float)(uint32_t)(now_us - power.rx_us) : -1.0f,
+// #if DRV_VOFA_CHANNEL_COUNT >= 22U
+//         [20] = estimate.valid ? estimate.power_w : -1.0f,
+//         [21] = estimate.valid ? (float)(uint32_t)(now_us - estimate.estimate_us) : -1.0f,
+// #endif
+//     };
+//     for (unsigned int i = 0; i < 4U; ++i) {
+//         data[1U + i] = wheel_samples[i].submitted_current * ARMORED_C620_CURRENT_A_PER_LSB;
+//         data[5U + i] = lib_rpm_to_rad_s(wheel_samples[i].speed_rpm);
+//         data[9U + i] = (float)wheel_samples[i].feedback_current;
+//         data[15U + i] = wheel_samples[i].has_feedback
+//             ? (float)(uint32_t)(now_us - wheel_samples[i].feedback_rx_us) : -1.0f;
+//     }
+//     (void)drv_vofa_port_send(data);
+// }
+
+void app_armored_ctrl_vofa_send_power_meter_temp(void)
 {
-    const float power_w = s_power_rx.power; // CH0 功率计测得的电池侧功率，W
-    (void)drv_vofa_port_send_channels(&power_w, 1U);
+    float data[DRV_VOFA_CHANNEL_COUNT] ={0};
+    data[0] = s_power_meter1.data.power;
+    data[1] = s_power_meter1.data.bat_v * 0.01f;
+    data[2] = s_power_meter1.data.bat_i * 0.01f;
+    data[3] = s_super_cap.feedback.battery_current;
+    data[4] = s_super_cap.feedback.battery_voltage;
+        (void)drv_vofa_port_send(data);
 }
+
 
 /** 将 DBUS 摇杆映射到 [-1, 1]，回中死区输出为 0。 */
 static float armored_dbus_axis_temp(uint16_t channel)
@@ -629,18 +720,26 @@ void app_armored_ctrl_1khz_temp(void)
             wheels[i]->pid.kd = armored_ctrl_temp.wheel_kd;
             wheels[i]->pid.max_iout = armored_ctrl_temp.wheel_max_iout;
         }
+        app_armored_super_cap_update_control(mecanum_feedback_is_fresh(),1);
         if (ARMORED_TEMP_WHEEL_SOURCE == ARMORED_TEMP_WHEEL_DBUS) {
             armored_wheel_dbus_ctrl_temp();
         } else if (ARMORED_TEMP_WHEEL_SOURCE == ARMORED_TEMP_WHEEL_GAMEPAD &&
                    !armored_wheel_gamepad_update_temp()) {
             (void)mecanum_stop();
-        } else {
+        } else if (ARMORED_TEMP_WHEEL_SOURCE == ARMORED_TEMP_WHEEL_DBUS_KEYBROAD) {
+            armored_keymap_read_cmd_tmp(&s_cmd);
+            s_ctrl.target_vx = s_cmd.vx;
+            s_ctrl.target_vy = s_cmd.vy;
+            armored_speed_ramp_update(0.004f);
+            mecanum_ctrl_body(s_ctrl.speed_ramp.vx, s_ctrl.speed_ramp.vy,0.0f,0.0f);
+        }else {
             if (game_ctrler.rb) {
                 (void)mecanum_ctrl_world(armored_ctrl_temp.vx, armored_ctrl_temp.vy, armored_ctrl_temp.wz,s_imu->euler.yaw, 0.0f);
             }
             else{ (void)mecanum_ctrl_body(armored_ctrl_temp.vx, armored_ctrl_temp.vy, armored_ctrl_temp.wz, 0.0f);}
 
         }
-        app_armored_ctrl_vofa_send_temp();
+        app_armored_ctrl_vofa_send_power_meter_temp();
+        app_armored_super_cap_tx_step();
     }
 }

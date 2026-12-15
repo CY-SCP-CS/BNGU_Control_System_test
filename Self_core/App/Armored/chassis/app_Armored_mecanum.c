@@ -4,9 +4,11 @@
 
 #include "App/Armored/Armored_cfg.h"
 #include "app_Armored_mecanum.h"
+#include "App/Armored/chassis/app_Armored_super_cap.h"
 #include "drv_motor.h"
 #include "bsp_can.h"
 #include "Lib/Lib_math/lib_math.h"
+#include "Bsp/bsp_tim.h"
 
 #include <math.h>
 #include <string.h>
@@ -27,28 +29,35 @@ M3508_wheel_drive MOTOR_DRIVE_RR = {   //后右
     .feedback_id = MOTOR_DRIVE_RR_FEEDBACKID,
 };
 
+uint32_t sendcurrent_tx_us;
+uint8_t has_send_current;
+armored_wheel_power_sample_t armored_submitted_wheel_power;
+
 static uint8_t  s_mecanum_initialized = 0U;
 
 static void mecnum_feedback(uint32_t std_id, uint8_t *data, uint8_t len)
 {
     if (!data || len != 8U) {return;}
 
-    drv_motor_data_t * cur;
+    M3508_wheel_drive * cur;
     switch (std_id) {
     case MOTOR_DRIVE_FL_FEEDBACKID:
-        cur = &MOTOR_DRIVE_FL.motor_data; break;
+        cur = &MOTOR_DRIVE_FL; break;
     case MOTOR_DRIVE_RL_FEEDBACKID:
-        cur = &MOTOR_DRIVE_RL.motor_data; break;
+        cur = &MOTOR_DRIVE_RL; break;
     case MOTOR_DRIVE_FR_FEEDBACKID:
-        cur = &MOTOR_DRIVE_FR.motor_data; break;
+        cur = &MOTOR_DRIVE_FR; break;
     case MOTOR_DRIVE_RR_FEEDBACKID:
-        cur = &MOTOR_DRIVE_RR.motor_data; break;
+        cur = &MOTOR_DRIVE_RR; break;
     default:
         cur = NULL; break;
 
     }
     if (cur == NULL) return;
-    drv_motor_solve_dji(data, cur);
+    const uint32_t rx_us = bsp_tim_get_tick_us();
+    drv_motor_solve_dji(data, &cur->motor_data);
+    cur->feedback_rx_us = rx_us;
+    cur->has_feedback = 1U;
 }
 
 static void mecanum_pid_init(void){
@@ -118,16 +127,62 @@ static void mecnum_pid_ctrl(float pitch)
 static uint8_t mecnum_current_send(void)
 {
     uint8_t frame[8] = {0};
+    int16_t current[4] = {0}; // FL、RL、FR、RR
+    armored_wheel_power_sample_t estimate = {0};
 
     if (s_mecanum_initialized){
+        current[0] = MOTOR_DRIVE_FL.send_current;
+        current[1] = MOTOR_DRIVE_RL.send_current;
+        current[2] = MOTOR_DRIVE_FR.send_current;
+        current[3] = MOTOR_DRIVE_RR.send_current;
+
+        const M3508_wheel_drive *const wheels[4] = {&MOTOR_DRIVE_FL, &MOTOR_DRIVE_RL, &MOTOR_DRIVE_FR, &MOTOR_DRIVE_RR};
+        int16_t speed_rpm[4];
+        const uint32_t irq_state = __get_PRIMASK();
+        __disable_irq();
+        estimate.estimate_us = bsp_tim_get_tick_us();
+        estimate.valid = 1U;
+        for (unsigned int i = 0; i < 4U; ++i) {
+            speed_rpm[i] = wheels[i]->motor_data.speed;
+            estimate.valid &= wheels[i]->has_feedback &&(uint32_t)
+            (estimate.estimate_us - wheels[i]->feedback_rx_us) < 10000U;
+        }
+        __set_PRIMASK(irq_state);
+
+        if (estimate.valid) {                //模型限流以及算限流之后用模型估计的功率
+            float current_a[4];
+            float rotor_speed_rad_s[4];
+            for (unsigned int i = 0; i < 4U; ++i) {
+                current_a[i] = current[i] * ARMORED_C620_CURRENT_A_PER_LSB;
+                rotor_speed_rad_s[i] = lib_rpm_to_rad_s(speed_rpm[i]);
+            }
+            const float scale =armored_wheel_power_limit_step(current_a, rotor_speed_rad_s, 5);
+            for (unsigned int i = 0U; i < 4U; ++i) {
+                current[i] = (int16_t)((float)current[i] * scale);
+                current_a[i] = current[i] * ARMORED_C620_CURRENT_A_PER_LSB;
+            }
+            estimate.power_w = app_armored_wheel_power_estimate(current_a, rotor_speed_rad_s);
+        }
+        else {for (unsigned int i = 0U; i < 4U; ++i) {current[i] =0U;}}
+
         // 0x1FF 的四个电流槽位依次对应反馈 ID 0x205～0x208。
-        drv_motor_set_dji(frame , MOTOR_DRIVE_FL_FEEDBACKID - 0x205U , MOTOR_DRIVE_FL.send_current);
-        drv_motor_set_dji(frame , MOTOR_DRIVE_RL_FEEDBACKID - 0x205U , MOTOR_DRIVE_RL.send_current);
-        drv_motor_set_dji(frame , MOTOR_DRIVE_FR_FEEDBACKID - 0x205U , MOTOR_DRIVE_FR.send_current);
-        drv_motor_set_dji(frame , MOTOR_DRIVE_RR_FEEDBACKID - 0x205U , MOTOR_DRIVE_RR.send_current);
+        drv_motor_set_dji(frame, MOTOR_DRIVE_FL_FEEDBACKID - 0x205U, current[0]);
+        drv_motor_set_dji(frame, MOTOR_DRIVE_RL_FEEDBACKID - 0x205U, current[1]);
+        drv_motor_set_dji(frame, MOTOR_DRIVE_FR_FEEDBACKID - 0x205U, current[2]);
+        drv_motor_set_dji(frame, MOTOR_DRIVE_RR_FEEDBACKID - 0x205U, current[3]);
     }
 
-    return bsp_can_tx(&hcan2 , M3508_SEND_ID , frame);
+    const uint8_t state = bsp_can_tx(&hcan2, M3508_SEND_ID, frame);
+    if (state == 0U) {
+        sendcurrent_tx_us = bsp_tim_get_tick_us();
+        MOTOR_DRIVE_FL.submitted_current = current[0];
+        MOTOR_DRIVE_RL.submitted_current = current[1];
+        MOTOR_DRIVE_FR.submitted_current = current[2];
+        MOTOR_DRIVE_RR.submitted_current = current[3];
+        armored_submitted_wheel_power = estimate;
+        has_send_current = 1U;
+    }
+    return state;
 }
 
 /**
@@ -281,4 +336,27 @@ uint8_t mecanum_stop(void)
     }
 
     return mecnum_current_send();
+}
+
+uint8_t mecanum_feedback_is_fresh(void)
+{
+    const M3508_wheel_drive *const wheels[4] = {
+        &MOTOR_DRIVE_FL, &MOTOR_DRIVE_RL, &MOTOR_DRIVE_FR, &MOTOR_DRIVE_RR
+    };
+    uint8_t fresh = 1U;
+
+    const uint32_t irq_state = __get_PRIMASK();
+    __disable_irq();
+
+    const uint32_t now_us = bsp_tim_get_tick_us();
+    for (uint8_t i = 0U; i < 4U; ++i) {
+        if (!wheels[i]->has_feedback ||
+            (uint32_t)(now_us - wheels[i]->feedback_rx_us) >= 10000U) {
+            fresh = 0U;
+            break;
+            }
+    }
+
+    __set_PRIMASK(irq_state);
+    return fresh;
 }

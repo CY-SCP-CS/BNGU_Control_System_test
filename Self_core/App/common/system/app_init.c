@@ -25,6 +25,7 @@
 #include "app_sentry_gimbal.h"
 #include "App/Armored/chassis/app_Armored_ui.h"
 #include "App/Armored/chassis/app_Armored_ctrl.h"
+#include "App/Armored/chassis/app_Armored_super_cap.h"
 #include "App/Navigation/navigation_ctrl.h"
 
 #if CURRENT_BOARD == BOARD_CHASSIS
@@ -37,8 +38,10 @@ static void app_init_chassis_robot(void)
     drv_imu_set_algorithm(&app_chassis_imu, IMU_AHRS_ALGORITHM);
 
 #if CURRENT_ROBOT == ROBOT_HERO
+    bsp_tim_tick_us_start();
     app_control_ui_init();
     app_armored_ctrl_init_temp(&app_chassis_imu); // 临时：麦轮 PID、关节 MIT 调参
+    //app_armored_super_cap_init();
 #elif CURRENT_ROBOT == ROBOT_INFANTRY
     /* 预留：App/infantry/chassis/app_infantry_chassis_init() */
 #elif CURRENT_ROBOT == ROBOT_SENTRY
