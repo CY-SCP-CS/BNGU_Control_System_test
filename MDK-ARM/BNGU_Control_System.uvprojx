@@ -340,7 +340,7 @@
               <MiscControls></MiscControls>
               <Define>USE_HAL_DRIVER,STM32F407xx,CURRENT_BOARD=BOARD_CHASSIS</Define>
               <Undefine></Undefine>
-              <IncludePath>../Core/Inc;../Drivers/STM32F4xx_HAL_Driver/Inc;../Drivers/STM32F4xx_HAL_Driver/Inc/Legacy;../Drivers/CMSIS/Device/ST/STM32F4xx/Include;../Drivers/CMSIS/Include;../Self_core/App/common/communication;../Self_core/App/common/system;../Self_core/App/sentry/chassis;../Self_core/App/sentry/gimbal;../Self_core/Bsp;../Self_core/Drv/Drv_buzzer;../Self_core/Drv/Drv_dbus;../Self_core/Drv/Drv_imu;../Self_core/Drv/Drv_led;../Self_core/Drv/Drv_motor;../Self_core/Drv/Drv_power_measure;../Self_core/Drv/Drv_vofa;../Self_core/Drv/Drv_referee;../Self_core/Lib/Lib_filter;../Self_core/Lib/Lib_math;../Self_core/Lib/Lib_pid;../Self_core/Lib/Lib_Typedef;../Self_core;../Self_core/App/sentry;../Self_core/App/Armored;../Self_core/App/Armored/chassis/ui_generated;../Self_core/Drv/Drv_mag;../Self_core/App/common/diagnostic;../Self_core/Drv/Drv_melody</IncludePath>
+              <IncludePath>../Core/Inc;../Drivers/STM32F4xx_HAL_Driver/Inc;../Drivers/STM32F4xx_HAL_Driver/Inc/Legacy;../Drivers/CMSIS/Device/ST/STM32F4xx/Include;../Drivers/CMSIS/Include;../Self_core/App/common/communication;../Self_core/App/common/system;../Self_core/App/sentry/chassis;../Self_core/App/sentry/gimbal;../Self_core/Bsp;../Self_core/Drv/Drv_buzzer;../Self_core/Drv/Drv_dbus;../Self_core/Drv/Drv_imu;../Self_core/Drv/Drv_led;../Self_core/Drv/Drv_motor;../Self_core/Drv/Drv_power_measure;../Self_core/Drv/Drv_super_cap;../Self_core/Drv/Drv_vofa;../Self_core/Drv/Drv_referee;../Self_core/Lib/Lib_filter;../Self_core/Lib/Lib_math;../Self_core/Lib/Lib_pid;../Self_core/Lib/Lib_Typedef;../Self_core;../Self_core/App/sentry;../Self_core/App/Armored;../Self_core/App/Armored/chassis/ui_generated;../Self_core/Drv/Drv_mag;../Self_core/App/common/diagnostic;../Self_core/Drv/Drv_melody</IncludePath>
             </VariousControls>
           </Cads>
           <Aads>
@@ -661,6 +661,26 @@
               <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_gimbal.c</FilePath>
             </File>
             <File>
+              <FileName>app_sentry_yaw_uart.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\identification\app_sentry_yaw_uart.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_experiment.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\identification\app_sentry_yaw_experiment.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_id.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\identification\app_sentry_yaw_id.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_eso.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_eso.c</FilePath>
+            </File>
+            <File>
               <FileName>app_sentry_common.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\sentry\app_sentry_common.h</FilePath>
@@ -821,6 +841,21 @@
           </Files>
         </Group>
         <Group>
+          <GroupName>Self_core\Drv\Drv_super_cap</GroupName>
+          <Files>
+            <File>
+              <FileName>drv_super_cap.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\Drv\Drv_super_cap\drv_super_cap.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_super_cap_port.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\Drv\Drv_super_cap\drv_super_cap_port.c</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
           <GroupName>Self_core\Drv\Drv_referee</GroupName>
           <Files>
             <File>
@@ -945,6 +980,16 @@
               <FileName>ui_types.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\Armored\chassis\ui_generated\ui_types.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_ctrl.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_ctrl.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_ctrl.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_ctrl.h</FilePath>
             </File>
           </Files>
         </Group>
@@ -1698,6 +1743,26 @@
               <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_gimbal.c</FilePath>
             </File>
             <File>
+              <FileName>app_sentry_yaw_uart.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\identification\app_sentry_yaw_uart.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_experiment.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\identification\app_sentry_yaw_experiment.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_id.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\identification\app_sentry_yaw_id.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_eso.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_eso.c</FilePath>
+            </File>
+            <File>
               <FileName>app_sentry_common.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\sentry\app_sentry_common.h</FilePath>
@@ -1858,6 +1923,21 @@
           </Files>
         </Group>
         <Group>
+          <GroupName>Self_core\Drv\Drv_super_cap</GroupName>
+          <Files>
+            <File>
+              <FileName>drv_super_cap.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\Drv\Drv_super_cap\drv_super_cap.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_super_cap_port.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\Drv\Drv_super_cap\drv_super_cap_port.c</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
           <GroupName>Self_core\Drv\Drv_referee</GroupName>
           <Files>
             <File>
@@ -1983,6 +2063,16 @@
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\Armored\chassis\ui_generated\ui_types.h</FilePath>
             </File>
+            <File>
+              <FileName>app_Armored_ctrl.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_ctrl.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_ctrl.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_ctrl.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -2077,75 +2167,6 @@
         </Group>
         <Group>
           <GroupName>::CMSIS</GroupName>
-          <GroupOption>
-            <CommonProperty>
-              <UseCPPCompiler>0</UseCPPCompiler>
-              <RVCTCodeConst>0</RVCTCodeConst>
-              <RVCTZI>0</RVCTZI>
-              <RVCTOtherData>0</RVCTOtherData>
-              <ModuleSelection>0</ModuleSelection>
-              <IncludeInBuild>0</IncludeInBuild>
-              <AlwaysBuild>2</AlwaysBuild>
-              <GenerateAssemblyFile>2</GenerateAssemblyFile>
-              <AssembleAssemblyFile>2</AssembleAssemblyFile>
-              <PublicsOnly>2</PublicsOnly>
-              <StopOnExitCode>11</StopOnExitCode>
-              <CustomArgument></CustomArgument>
-              <IncludeLibraryModules></IncludeLibraryModules>
-              <ComprImg>1</ComprImg>
-            </CommonProperty>
-            <GroupArmAds>
-              <Cads>
-                <interw>2</interw>
-                <Optim>0</Optim>
-                <oTime>2</oTime>
-                <SplitLS>2</SplitLS>
-                <OneElfS>2</OneElfS>
-                <Strict>2</Strict>
-                <EnumInt>2</EnumInt>
-                <PlainCh>2</PlainCh>
-                <Ropi>2</Ropi>
-                <Rwpi>2</Rwpi>
-                <wLevel>0</wLevel>
-                <uThumb>2</uThumb>
-                <uSurpInc>2</uSurpInc>
-                <uC99>2</uC99>
-                <uGnu>2</uGnu>
-                <useXO>2</useXO>
-                <v6Lang>0</v6Lang>
-                <v6LangP>0</v6LangP>
-                <vShortEn>2</vShortEn>
-                <vShortWch>2</vShortWch>
-                <v6Lto>2</v6Lto>
-                <v6WtE>2</v6WtE>
-                <v6Rtti>2</v6Rtti>
-                <VariousControls>
-                  <MiscControls></MiscControls>
-                  <Define></Define>
-                  <Undefine></Undefine>
-                  <IncludePath></IncludePath>
-                </VariousControls>
-              </Cads>
-              <Aads>
-                <interw>2</interw>
-                <Ropi>2</Ropi>
-                <Rwpi>2</Rwpi>
-                <thumb>2</thumb>
-                <SplitLS>2</SplitLS>
-                <SwStkChk>2</SwStkChk>
-                <NoWarn>2</NoWarn>
-                <uSurpInc>2</uSurpInc>
-                <useXO>2</useXO>
-                <ClangAsOpt>0</ClangAsOpt>
-                <VariousControls>
-                  <MiscControls></MiscControls>
-                  <Define></Define>
-                  <Undefine></Undefine>
-                  <IncludePath></IncludePath>
-                </VariousControls>
-              </Aads>
-            </GroupArmAds>
-          </GroupOption>
         </Group>
       </Groups>
     </Target>

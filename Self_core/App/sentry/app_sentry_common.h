@@ -21,16 +21,17 @@
 #define SENTRY_CHASSIS_TAR_POWER        100.0f  // 功率计闭环目标功率，W。
 #define SENTRY_CHASSIS_ESTOP            (-32768) // 0x111 的 vx 急停保留值。
 
-/* 速度斜坡：平移在云台板输入参考系中处理，转换后底盘不再重复平移限速。
- * 遥控输入 1 kHz、上位机转发 200 Hz；旋转在底盘板 1 kHz 独立处理。
- * 普通减速、换向同样经过斜坡；急停立即清零。加速度须大于 0。
+/* 速度斜坡：平移按二维速度增量模长限制，旋转独立限制，1 kHz 更新。
+ * 普通减速、换向同样经过斜坡；减速限值独立设置，急停立即清零。加减速度须大于 0。
  * 以下为实车试调起点，减小更柔和、增大更跟手。
  */
 #ifndef SENTRY_CHASSIS_RAMP_ENABLE
 #define SENTRY_CHASSIS_RAMP_ENABLE 1
 #endif
-#define SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 3000.0f // 3 m/s^2。
-#define SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2 9.0f  // rad/s^2。
+#define SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 6000.0f // 平移加速度，mm/s^2。
+#define SENTRY_CHASSIS_LINEAR_DECEL_MM_S2 12000.0f // 平移减速度，mm/s^2。
+#define SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2 20.0f // 旋转加速度，rad/s^2。
+#define SENTRY_CHASSIS_ANGULAR_DECEL_RAD_S2 40.0f // 旋转减速度，rad/s^2。
 
 /* 明显自转时跳过平移斜坡；旋转加减速斜坡保持。
  * 根据旋转指令及其加减速过程判断，阈值滞回避免中位抖动反复切换。
@@ -46,6 +47,13 @@
 #define SENTRY_SWERVE_R_CAL_ANGLE (-LIB_PI * 0.25f) // 右轮参考姿态相对车体 x 轴的角度。
 #define SENTRY_STEER_L_DIRECTION  1.0f  // 左舵机逻辑正方向：编码器角度和输出电流共用。
 #define SENTRY_STEER_R_DIRECTION 1.0f  // 右舵机逻辑正方向：编码器角度和输出电流共用。
+
+/** 欧拉角，单位 rad。 */
+typedef struct {
+    float yaw;
+    float pitch;
+    float roll;
+} app_sentry_euler_t;
 
 /** 车体坐标系速度，x/y 单位 mm/s，w 单位 rad/s。 */
 typedef struct {
@@ -80,8 +88,8 @@ typedef struct {
 
 /* CAN 模式下的最低优先级自动巡扫，角度和角速度单位均为 rad、rad/s。 */
 #define SENTRY_GIMBAL_SCAN_ENABLE       1U
-#define SENTRY_GIMBAL_SCAN_YAW_SPEED    (20.0f * LIB_PI / 180.0f) // 持续左转。
-#define SENTRY_GIMBAL_SCAN_PITCH_SPEED  (6.0f * LIB_PI / 180.0f)
+#define SENTRY_GIMBAL_SCAN_YAW_SPEED    (90.0f * LIB_PI / 180.0f) // 持续左转。
+#define SENTRY_GIMBAL_SCAN_PITCH_SPEED  (90.0f * LIB_PI / 180.0f)
 #define SENTRY_GIMBAL_SCAN_PITCH_MIN    SENTRY_GIMBAL_PITCH_MIN
 #define SENTRY_GIMBAL_SCAN_PITCH_MAX    SENTRY_GIMBAL_PITCH_MAX
 #define SENTRY_GIMBAL_CAN_POSE_TIMEOUT_MS 200U
@@ -111,15 +119,15 @@ typedef struct {
 /** 云台接收指令的控制方式。 */
 typedef enum {
     APP_SENTRY_GIMBAL_MODE_INC_ANGLE = 1U, // 增量角度模式。
-    APP_SENTRY_GIMBAL_MODE_SPEED     = 2U, // 速度模式。
+    APP_SENTRY_GIMBAL_MODE_SPEED = 2U, // 速度模式。
     APP_SENTRY_GIMBAL_MODE_ABS_ANGLE = 3U  // 绝对角度模式。
 } app_sentry_gimbal_mode_t;
 
 /** 发射机构控制方式。 */
 typedef enum {
-    APP_SENTRY_FIRE_OFF     = 1U, // 摩擦轮和拨弹轮均停止。
-    APP_SENTRY_FIRE_ON      = 2U, // 摩擦轮和拨弹轮正转。
-    APP_SENTRY_FIRE_FIR     = 3U, // 摩擦轮转动，拨弹轮停止。
+    APP_SENTRY_FIRE_OFF = 1U, // 摩擦轮和拨弹轮均停止。
+    APP_SENTRY_FIRE_ON = 2U, // 摩擦轮和拨弹轮正转。
+    APP_SENTRY_FIRE_FIR = 3U, // 摩擦轮转动，拨弹轮停止。
     APP_SENTRY_FIRE_REVERSE = 4U  // 摩擦轮转动，拨弹轮反转。
 } app_sentry_fire_mode_t;
 

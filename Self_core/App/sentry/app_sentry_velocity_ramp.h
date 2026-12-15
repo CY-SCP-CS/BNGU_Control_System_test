@@ -16,7 +16,7 @@ static inline void app_sentry_velocity_ramp_update(app_sentry_velocity_ramp_t *s
 #if SENTRY_CHASSIS_RAMP_ENABLE
     float dx = x - state->x, dy = y - state->y;
     float distance = sqrtf(dx*dx + dy*dy);
-    float step = SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * dt;
+    float step = (dx*state->x+dy*state->y<0 ? SENTRY_CHASSIS_LINEAR_DECEL_MM_S2 : SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2)*dt;
     if (distance > step) {
         state->x += dx * (step / distance);
         state->y += dy * (step / distance);
@@ -37,7 +37,8 @@ static inline void app_sentry_velocity_ramp_update_for_motion(
 {
 #if SENTRY_CHASSIS_RAMP_ENABLE && SENTRY_CHASSIS_SPIN_BYPASS_ENABLE
     omega = lib_clamp(omega, -SENTRY_CHASSIS_VW_TAR_SPEED_MAX, SENTRY_CHASSIS_VW_TAR_SPEED_MAX);
-    float angular_step = SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2 * dt;
+    float delta=omega-state->rotation_speed;
+    float angular_step = (delta*state->rotation_speed<0 ? SENTRY_CHASSIS_ANGULAR_DECEL_RAD_S2 : SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2)*dt;
     state->rotation_speed += lib_clamp(omega - state->rotation_speed,
                                        -angular_step, angular_step);
     /* 松开旋转指令后，仍在旋转减速阶段时继续旁路。 */

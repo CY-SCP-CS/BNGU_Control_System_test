@@ -9,6 +9,7 @@
 #include "app_sentry_gimbal.h"
 
 #include "bsp_can.h"
+#include "bsp_tim.h"
 #include "drv_dbus.h"
 #include "lib_math.h"
 #include "app_sentry_velocity_ramp.h"
@@ -23,7 +24,10 @@ static app_gimbal_comm_rx_t s_rx;
 static volatile uint8_t s_radar_is_pending;
 static volatile uint8_t s_updated_mask;
 static uint8_t s_has_radar_command;
+static volatile uint32_t s_radar_command_tick_ms;
 static app_sentry_velocity_ramp_t s_can_chassis_ramp;
+static uint32_t s_test_sequence;
+static uint32_t s_test_tx_tick_ms;
 
 /** 0x233 实际提交给 BSP 的帧；保留外部符号供 Keil Watch 核对运行中的固件与字节。
  *  accepted_count 仅表示 BSP 接受，不能作为 CAN 总线 ACK 或上位机收到的证明。
@@ -51,6 +55,7 @@ static void on_radar_cmd(uint32_t std_id, uint8_t *data, uint8_t len)
     }
     memcpy(&s_rx.radar_speed, data, sizeof(s_rx.radar_speed));
     s_updated_mask |= APP_GIMBAL_COMM_UPDATE_RADAR_SPEED;
+    s_radar_command_tick_ms=bsp_tim_get_tick_ms();
     s_radar_is_pending = 1;
 }
 
@@ -138,6 +143,8 @@ void app_gimbal_comm_init(void)
     s_updated_mask = 0U;
     s_has_radar_command = 0U;
     s_can_chassis_ramp = (app_sentry_velocity_ramp_t){0};
+    s_test_sequence = 0U;
+    s_test_tx_tick_ms = bsp_tim_get_tick_ms();
 
     bsp_can_rx_reg(&hcan1, APP_GIMBAL_CAN_ID_RADAR_SPEED,
                                  on_radar_cmd);
@@ -211,6 +218,7 @@ void app_gimbal_comm_process(void)
     __disable_irq();
     uint8_t is_pending = s_radar_is_pending;
     app_gimbal_radar_cmd_t cmd = s_rx.radar_speed;
+    uint32_t received_ms=s_radar_command_tick_ms;
     s_radar_is_pending = 0;
     __set_PRIMASK(irq_state);
     app_gimbal_dbus_input_t input = {
@@ -220,6 +228,12 @@ void app_gimbal_comm_process(void)
     if (input.source != APP_GIMBAL_INPUT_CAN) {
         s_has_radar_command = 0U;
         s_can_chassis_ramp = (app_sentry_velocity_ramp_t){0};
+        return;
+    }
+    /* Re-forwarding an old command must not keep chassis watchdog alive forever. */
+    if ((uint32_t)(bsp_tim_get_tick_ms()-received_ms)>=100U) {
+        s_has_radar_command=0U;
+        s_can_chassis_ramp=(app_sentry_velocity_ramp_t){0};
         return;
     }
     if (is_pending) s_has_radar_command = 1U;
@@ -263,6 +277,23 @@ static void gimbal_forward_chassis_speed_cmd(const app_gimbal_radar_cmd_t *cmd)
 }
 
 // ─── 发送接口 ─────────────────────────────────────
+
+void app_gimbal_comm_test_tx(uint32_t interval_ms)
+{
+    uint32_t now_ms = bsp_tim_get_tick_ms();
+    if (interval_ms == 0U
+        || (uint32_t)(now_ms - s_test_tx_tick_ms) < interval_ms) {
+        return;
+    }
+    s_test_tx_tick_ms = now_ms;
+
+    uint8_t data[8];
+    uint32_t sequence = ++s_test_sequence;
+    uint32_t timestamp_us = bsp_tim_get_tick_us();
+    memcpy(data, &sequence, sizeof(sequence));
+    memcpy(data + 4, &timestamp_us, sizeof(timestamp_us));
+    (void)bsp_can_tx(&hcan1, APP_GIMBAL_CAN_ID_TEST, data);
+}
 
 void app_gimbal_comm_gyro_tx(float yaw_tar_speed, float pitch_tar_speed)
 {
@@ -319,8 +350,9 @@ void app_gimbal_comm_quat_tx(int16_t q0, int16_t q1,
     app_gimbal_quat_tx_debug.scaled_quat[3] = q3;
     memcpy(app_gimbal_quat_tx_debug.payload, data, sizeof(data));
     app_gimbal_quat_tx_debug.attempt_count++;
-    app_gimbal_quat_tx_debug.last_status = bsp_can_tx(&hcan1, APP_GIMBAL_CAN_ID_IMU_QUATERNION, data);
-    if (app_gimbal_quat_tx_debug.last_status == 0U) {
+    uint8_t result = bsp_can_tx(&hcan1, APP_GIMBAL_CAN_ID_IMU_QUATERNION, data);
+    app_gimbal_quat_tx_debug.last_status = result;
+    if (result == 0U) {
         app_gimbal_quat_tx_debug.accepted_count++;
     }
 }

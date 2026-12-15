@@ -24,6 +24,7 @@
 #include "app_sentry_chassis.h"
 #include "app_sentry_gimbal.h"
 #include "App/Armored/chassis/app_Armored_ui.h"
+#include "App/Armored/chassis/app_Armored_ctrl.h"
 #include "App/Navigation/navigation_ctrl.h"
 
 #if CURRENT_BOARD == BOARD_CHASSIS
@@ -37,7 +38,7 @@ static void app_init_chassis_robot(void)
 
 #if CURRENT_ROBOT == ROBOT_HERO
     app_control_ui_init();
-    /* 预留：App/hero/chassis/app_hero_chassis_init() */
+    app_armored_ctrl_init_temp(&app_chassis_imu); // 临时：麦轮 PID、关节 MIT 调参
 #elif CURRENT_ROBOT == ROBOT_INFANTRY
     /* 预留：App/infantry/chassis/app_infantry_chassis_init() */
 #elif CURRENT_ROBOT == ROBOT_SENTRY
@@ -75,6 +76,9 @@ void app_init(void)
     bsp_can_start(&hcan1, 0U, 14U);
     bsp_can_start(&hcan2, 14U, 14U);
     bsp_tim_reg_callback(&htim14, app_control_1khz);
+#if CURRENT_BOARD == BOARD_GIMBAL && CURRENT_ROBOT == ROBOT_SENTRY && SENTRY_CAN_TEST_ENABLE
+    bsp_tim_tick_us_start();
+#endif
 
     /* Drv */
     drv_led_port_init();
@@ -90,4 +94,5 @@ void app_init(void)
 #elif CURRENT_BOARD == BOARD_GIMBAL
     app_init_gimbal_robot();
 #endif /* CURRENT_BOARD */
+    app_control_init_complete();
 }

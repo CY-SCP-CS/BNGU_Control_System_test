@@ -179,6 +179,8 @@ void drv_imu_init(drv_imu_t *imu, const drv_imu_bus_t *bus)
     imu->gyro_lsb_to_radps = DRV_IMU_GYRO_2000_LSB_TO_RADPS;
     imu->quat.q0       = 1.0f;
     imu->mounting_quat.q0 = 1.0f;
+    drv_imu_mag_default_config(&imu->mag_config);
+    imu->mag.status = DRV_IMU_MAG_UNCALIBRATED;
     drv_imu_ekf_default_config(&imu->ekf_config);
     drv_imu_vqf_default_config(&imu->vqf_config);
     drv_imu_reset_filter(imu);
@@ -280,6 +282,134 @@ uint8_t drv_imu_set_mounting(drv_imu_t *imu, float roll_deg, float pitch_deg, fl
     return 1U;
 }
 
+void drv_imu_mag_default_config(drv_imu_mag_config_t *config)
+{
+    if (!config) return;
+    memset(config, 0, sizeof(*config));
+    for (uint8_t i = 0U; i < 3U; ++i) config->correction[i][i] = 1.0f;
+    config->sensor_to_imu.q0 = 1.0f;
+    config->tau_s = 9.0f;
+    config->max_rate_deg_s = 5.0f;
+    config->min_field_uT = 10.0f;
+    config->max_field_uT = 100.0f;
+    config->norm_tolerance = 0.2f;
+    config->dip_tolerance_deg = 15.0f;
+    config->timeout_ms = 100U;
+    config->enabled = 1U;
+}
+
+uint8_t drv_imu_mag_configure(drv_imu_t *imu, const drv_imu_mag_config_t *config)
+{
+    if (!imu || !config) return 0U;
+    drv_imu_mag_config_t c = *config;
+    float offset[3] = {c.offset_uT.x, c.offset_uT.y, c.offset_uT.z};
+    float qnorm = c.sensor_to_imu.q0*c.sensor_to_imu.q0
+        + c.sensor_to_imu.q1*c.sensor_to_imu.q1
+        + c.sensor_to_imu.q2*c.sensor_to_imu.q2 + c.sensor_to_imu.q3*c.sensor_to_imu.q3;
+    if (!imu_filter_vec_valid(offset) || !isfinite(qnorm) || qnorm < 1e-6f
+        || !imu_filter_positive(c.tau_s) || !imu_filter_positive(c.max_rate_deg_s)
+        || !imu_filter_positive(c.min_field_uT) || !isfinite(c.max_field_uT)
+        || c.max_field_uT <= c.min_field_uT || !imu_filter_positive(c.norm_tolerance)
+        || c.norm_tolerance >= 1.0f || !imu_filter_positive(c.dip_tolerance_deg)
+        || c.dip_tolerance_deg >= 90.0f || !isfinite(c.declination_deg)
+        || c.timeout_ms == 0U || c.timeout_ms > 1000U
+        || c.enabled > 1U || c.calibrated > 1U || c.magnetic_north > 1U) return 0U;
+    for (uint8_t i = 0U; i < 3U; ++i) {
+        if (!imu_filter_vec_valid(c.correction[i])) return 0U;
+    }
+    const float *a = c.correction[0], *b = c.correction[1], *d = c.correction[2];
+    float det = a[0]*(b[1]*d[2]-b[2]*d[1]) - a[1]*(b[0]*d[2]-b[2]*d[0])
+        + a[2]*(b[0]*d[1]-b[1]*d[0]);
+    if (!isfinite(det) || det <= 1e-6f) return 0U;
+    imu_filter_quat_normalize(&c.sensor_to_imu);
+    imu->mag_config = c;
+    memset(&imu->mag, 0, sizeof(imu->mag));
+    imu->mag.status = !c.enabled ? DRV_IMU_MAG_DISABLED
+        : (!c.calibrated ? DRV_IMU_MAG_UNCALIBRATED : DRV_IMU_MAG_NOT_READY);
+    return 1U;
+}
+
+/** 将航向角差限制到 [-pi, pi]，避免跨越正负 180 度时走长路径。 */
+static float imu_heading_wrap(float angle)
+{
+    return atan2f(sinf(angle), cosf(angle));
+}
+
+uint8_t drv_imu_mag_update(drv_imu_t *imu, const drv_imu_real_t *field_uT,
+                           uint32_t sample_ms, uint32_t now_ms)
+{
+    if (!imu) return 0U;
+    const drv_imu_mag_config_t *c = &imu->mag_config;
+    drv_imu_mag_state_t *s = &imu->mag;
+    if (field_uT && (uint32_t)(now_ms-sample_ms) < c->timeout_ms) {
+        s->raw_field = *field_uT;
+        s->raw_tick_ms = sample_ms;
+    }
+    if (!c->enabled) { s->status = DRV_IMU_MAG_DISABLED; return 0U; }
+    if (!c->calibrated) { s->status = DRV_IMU_MAG_UNCALIBRATED; return 0U; }
+    if (!drv_imu_filter_is_ready(imu)) { s->status = DRV_IMU_MAG_NOT_READY; return 0U; }
+    if (!field_uT || (uint32_t)(now_ms-sample_ms) >= c->timeout_ms) {
+        s->status = DRV_IMU_MAG_STALE;
+        return 0U;
+    }
+    uint32_t elapsed_ms = sample_ms-s->sample_tick_ms;
+    if (s->has_sample && (elapsed_ms == 0U || elapsed_ms >= 0x80000000U)) return 0U;
+    float dt = s->has_sample ? fminf((float)(uint32_t)(sample_ms-s->sample_tick_ms)*0.001f, 0.1f) : 0.0f;
+    s->sample_tick_ms = sample_ms;
+    s->has_sample = 1U;
+    s->status = DRV_IMU_MAG_INVALID;
+    float raw[3] = {field_uT->x-c->offset_uT.x, field_uT->y-c->offset_uT.y,
+                    field_uT->z-c->offset_uT.z};
+    float corrected[3] = {0}, sensor[3], earth[3];
+    if (!imu_filter_vec_valid(raw)) { ++s->rejected_count; return 0U; }
+    for (uint8_t i = 0U; i < 3U; ++i) {
+        for (uint8_t j = 0U; j < 3U; ++j) corrected[i] += c->correction[i][j]*raw[j];
+    }
+    imu_filter_quat_rotate(&c->sensor_to_imu, corrected, sensor);
+    s->field = (drv_imu_real_t){sensor[0], sensor[1], sensor[2]};
+    float norm = imu_filter_norm(sensor);
+    if (!isfinite(norm) || norm < c->min_field_uT || norm > c->max_field_uT) {
+        ++s->rejected_count; return 0U;
+    }
+    /* 六轴四元数将磁场转到重力已对齐的世界系，水平投影用于航向观测。 */
+    imu_filter_quat_rotate(&imu->quat, sensor, earth);
+    float horizontal = hypotf(earth[0], earth[1]);
+    if (!imu_filter_vec_valid(earth) || horizontal < 0.1f*norm) {
+        ++s->rejected_count; return 0U;
+    }
+    float dip = atan2f(earth[2], horizontal);
+    float heading = atan2f(earth[1], earth[0]);
+    if (!s->has_reference) {
+        s->reference_norm = norm;
+        s->reference_dip = dip;
+        s->reference_heading = c->magnetic_north
+            ? c->declination_deg*IMU_FILTER_DEG_TO_RAD : heading;
+        s->has_reference = 1U;
+    }
+    if (fabsf(norm-s->reference_norm) > c->norm_tolerance*s->reference_norm
+        || fabsf(dip-s->reference_dip) > c->dip_tolerance_deg*IMU_FILTER_DEG_TO_RAD) {
+        s->status = DRV_IMU_MAG_DISTURBED;
+        ++s->rejected_count;
+        return 0U;
+    }
+    float error = imu_heading_wrap(s->reference_heading-heading-s->delta);
+    float step = (1.0f-expf(-dt/c->tau_s))*error;
+    float max_step = c->max_rate_deg_s*IMU_FILTER_DEG_TO_RAD*dt;
+    s->delta = imu_heading_wrap(s->delta+imu_filter_clip(step, -max_step, max_step));
+    s->status = DRV_IMU_MAG_USED;
+    ++s->accepted_count;
+    return 1U;
+}
+
+void drv_imu_get_attitude_quat(const drv_imu_t *imu, drv_imu_quat_t *out)
+{
+    if (!imu || !out) return;
+    float half = 0.5f*imu->mag.delta;
+    drv_imu_quat_t correction = {cosf(half), 0.0f, 0.0f, sinf(half)};
+    imu_filter_quat_multiply(&correction, &imu->quat, out);
+    imu_filter_quat_normalize(out);
+}
+
 void drv_imu_get_body_quat(const drv_imu_t *imu, drv_imu_quat_t *out)
 {
     if (!imu || !out) return;
@@ -289,7 +419,9 @@ void drv_imu_get_body_quat(const drv_imu_t *imu, drv_imu_quat_t *out)
     };
     /* 右乘固定安装旋转的逆：传感器姿态 -> 等效水平机体姿态。
      * 滤波器仍用原传感器系积分/观测，避免把补偿重复注入滤波状态。 */
-    imu_filter_quat_multiply(&imu->quat, &inverse_mount, out);
+    drv_imu_quat_t attitude;
+    drv_imu_get_attitude_quat(imu, &attitude);
+    imu_filter_quat_multiply(&attitude, &inverse_mount, out);
 }
 
 void drv_imu_get_body_gyro(const drv_imu_t *imu, drv_imu_real_t *out)
@@ -308,6 +440,17 @@ void drv_imu_get_body_gyro(const drv_imu_t *imu, drv_imu_real_t *out)
         else if (imu->algorithm == DRV_IMU_ALGO_VQF) sensor[i] -= imu->filter.vqf.bias[i];
         else sensor[i] += imu->integral_fb[i];
     }
+    float body[3];
+    imu_filter_quat_rotate(&imu->mounting_quat, sensor, body);
+    out->x = body[0];
+    out->y = body[1];
+    out->z = body[2];
+}
+
+void drv_imu_get_body_acc(const drv_imu_t *imu, drv_imu_real_t *out)
+{
+    if (!imu || !out) return;
+    const float sensor[3] = {imu->acc.x, imu->acc.y, imu->acc.z};
     float body[3];
     imu_filter_quat_rotate(&imu->mounting_quat, sensor, body);
     out->x = body[0];

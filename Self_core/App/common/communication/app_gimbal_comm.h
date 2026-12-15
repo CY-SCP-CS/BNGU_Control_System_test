@@ -12,15 +12,16 @@
 #define APP_GIMBAL_CAN_ID_RADAR_SPEED          0x120U  // 雷达/上位机底盘速度指令。
 #define APP_GIMBAL_CAN_ID_SPEED_NO_SHOOT       0x121U  // 无射击云台增量角度指令。
 #define APP_GIMBAL_CAN_ID_SPEED_FEEDBACK       0x122U  // 云台角速度反馈。
-#define APP_GIMBAL_CAN_ID_ANGLE_NO_SHOOT       0x123U  // 绝对角度并请求发射；保留原宏名。
+#define APP_GIMBAL_CAN_ID_ANGLE_NO_SHOOT       0x123U  // 绝对角度，不改变发射状态。
 #define APP_GIMBAL_CAN_ID_ANGLE_FEEDBACK       0x124U  // 云台绝对角度反馈。
 #define APP_GIMBAL_CAN_ID_SPEED_SHOOT          0x125U  // 带射击云台增量角度指令。
 #define APP_GIMBAL_CAN_ID_SHOOT_FEEDBACK       0x126U  // 发射机构状态反馈。
-#define APP_GIMBAL_CAN_ID_ANGLE_SHOOT          0x127U  // 绝对角度并请求发射，与 0x123 相同。
+#define APP_GIMBAL_CAN_ID_ANGLE_SHOOT          0x127U  // 绝对角度并请求发射。
 #define APP_GIMBAL_CAN_ID_SHOOT_CMD            0x129U  // 发射机构控制指令，DLC 为 4。
 #define APP_GIMBAL_CAN_ID_ANGLE_FEEDBACK_V2    0x130U  // 预留的角度反馈 V2。
 #define APP_GIMBAL_CAN_ID_IMU_QUATERNION       0x233U  // 云台控制姿态四元数反馈（保留原宏名）。
 #define APP_GIMBAL_CAN_ID_FUSED_YAW_PITCH      0x139U  // 融合欧拉角 yaw/pitch 反馈。
+#define APP_GIMBAL_CAN_ID_TEST                0x300U  // 通信测试序列号与微秒时间戳。
 #define APP_GIMBAL_CAN_ID_DM_IMU_REQUEST       0x31U   // 预留的达妙 IMU 请求。
 #define APP_GIMBAL_CAN_ID_DM_IMU_RESPONSE      0x39U   // 预留的达妙 IMU 响应。
 #define APP_GIMBAL_ANGLE_SHOOT_TARGET_DETECTED 0xFFFFU // 角度射击协议的目标检测标志。
@@ -39,7 +40,7 @@ typedef struct {
     float pitch_inc;   // pitch 角度增量，单位 rad，下转为正。
 } app_gimbal_speed_cmd_t;
 
-/** 0x123、0x127 云台绝对角度指令；CAN 模式下均可请求摩擦轮和拨弹轮正转。 */
+/** 0x123、0x127 云台绝对角度指令；仅 0x127 可请求摩擦轮和拨弹轮正转。 */
 typedef struct {
     float yaw_abs;     // 云台 yaw 绝对角度，单位 rad，与 0x124 同基准，左转为正。
     float pitch_abs;   // 云台 pitch 绝对角度，单位 rad，与 0x124 同基准，下转为正。
@@ -115,6 +116,15 @@ uint8_t app_gimbal_comm_dbus_rx(app_gimbal_dbus_input_t *input);
  * @note   仅当 S2 处于 CAN 挡时转发，避免在 CAN 接收中断中发送 CAN。
  */
 void app_gimbal_comm_process(void);
+
+/**
+ * @brief  按指定间隔尝试发送 0x300 测试帧，需在周期调度中调用。
+ * @param  interval_ms 发送间隔，单位 ms；0 表示暂停发送。
+ * @note   data[0..3] 为 uint32_t 序列号，data[4..7] 为 uint32_t 微秒时间戳，均为小端序。
+ *         序列号从 1 开始，每次尝试递增；时间戳在提交 BSP 前读取，包含后续排队延迟。
+ *         调度延误时不补发；与其他反馈帧共用 CAN1 发送队列。
+ */
+void app_gimbal_comm_test_tx(uint32_t interval_ms);
 
 /**
  * @brief  发送云台角速度反馈至 0x122。

@@ -40,6 +40,8 @@ add_executable(${CMAKE_PROJECT_NAME}
         Self_core/App/Armored/Armored_cfg.h
         Self_core/App/Armored/chassis/app_Armored_joint.c
         Self_core/App/Armored/chassis/app_Armored_joint.h
+        Self_core/App/Armored/chassis/app_Armored_ctrl.c
+        Self_core/App/Armored/chassis/app_Armored_ctrl.h
         Self_core/App/Navigation/chassis.c
         Self_core/App/Navigation/chassis.h
         Self_core/App/Navigation/Navigation_cfg.h
@@ -47,7 +49,9 @@ add_executable(${CMAKE_PROJECT_NAME}
         Self_core/App/Navigation/navigation_ctrl.h
         Self_core/Drv/Drv_game_controller/drv_game_controller.h
         Self_core/Drv/Drv_game_controller/drv_game_controller.c
-        Self_core/Drv/Drv_game_controller/drv_game_controller_port.c)
+        Self_core/Drv/Drv_game_controller/drv_game_controller_port.c
+        Self_core/App/Armored/chassis/app_Armored_super_cap.c
+        Self_core/App/Armored/chassis/app_Armored_super_cap.h)
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
@@ -89,6 +93,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_motor/drv_motor_port.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_power_measure/drv_power_measure.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_power_measure/drv_power_measure_port.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_super_cap/drv_super_cap.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_super_cap/drv_super_cap_port.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_referee/drv_referee.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_referee/drv_referee_port.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_vofa/drv_vofa.c
@@ -112,6 +118,10 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/common/system/app_init.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/chassis/app_sentry_chassis.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/app_sentry_gimbal.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/identification/app_sentry_yaw_uart.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/identification/app_sentry_yaw_experiment.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/identification/app_sentry_yaw_id.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/app_sentry_yaw_eso.c
 )
 
 # Add include paths
@@ -130,6 +140,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_melody
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_motor
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_power_measure
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_super_cap
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_referee
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_vofa
 

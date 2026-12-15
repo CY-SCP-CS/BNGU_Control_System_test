@@ -1,6 +1,6 @@
 /* TEMP_CHASSIS_VOFA: remove this test with the temporary telemetry. */
 #define main chassis_regression_main
-#include "test_chassis.c"
+#include "test_chassis_pr15.c"
 #undef main
 
 static unsigned debug_frame_count;
@@ -22,7 +22,7 @@ int main(void)
     static const int16_t current[] = {-3000, 2200, -400, 500};
     static const int16_t speed[] = {-1200, 925, -30, 40};
     uint8_t meter[8] = {0x60, 0x09, 0xc8, 0, 0xff, 0xff, 0xff, 0xff};
-    memset(&app_sentry_chassis_debug, 0, sizeof(app_sentry_chassis_debug));
+    memset(&s_motor_state,0,sizeof(s_motor_state));memset(&s_motion_state,0,sizeof(s_motion_state));
     s_power_state.model_config = (app_sentry_power_model_config_t)APP_SENTRY_POWER_MODEL_DEFAULT_CONFIG;
     app_sentry_chassis_init();
     memset(&test_rx, 0, sizeof(test_rx));

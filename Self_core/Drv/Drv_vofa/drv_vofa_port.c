@@ -58,3 +58,9 @@ drv_vofa_status_t drv_vofa_port_send_n(const float *data, size_t count)
 
     return DRV_VOFA_OK;
 }
+
+drv_vofa_status_t drv_vofa_port_send_channels(const float *data,size_t count)
+{
+    if(count>DRV_VOFA_CHANNEL_COUNT) return DRV_VOFA_ERR_ARGUMENT;
+    return drv_vofa_port_send_n(data,count);
+}

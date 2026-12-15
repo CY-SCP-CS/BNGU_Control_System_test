@@ -1,6 +1,6 @@
 /**
  * @file    app_sentry_gimbal.c
- * @brief   哨兵云台控制实现：双 yaw 独立 PID、pitch 控制与发射机构控制
+ * @brief   哨兵云台控制实现：双 yaw 可选 PID/LQR/LQI、pitch 与发射机构控制
  * @note    AHRS、yaw 和 pitch 按 1 kHz 调度；发射机构按 200 Hz 调度。
  *          CAN2 发送本板电机电流，CAN1 交换板间命令和云台状态。
  */
@@ -13,11 +13,20 @@
 #include "bsp_tim.h"
 
 #include "drv_imu.h"
+#include "drv_mag_port.h"
 #include "drv_motor.h"
 
 #include "drv_vofa.h"
 #include "bsp_cfg.h"
 #include "project_cfg.h"
+#ifndef SENTRY_YAW_LQ_CONFIG_HEADER
+#if SENTRY_YAW_ALGORITHM != SENTRY_YAW_ALGO_PID
+#define SENTRY_YAW_LQ_CONFIG_HEADER "app_sentry_yaw_lq_trial_config.h"
+#else
+#define SENTRY_YAW_LQ_CONFIG_HEADER "app_sentry_yaw_lq_config.h"
+#endif
+#endif
+#include SENTRY_YAW_LQ_CONFIG_HEADER
 
 #include "app_sentry_common.h"
 #include "app_sentry_velocity_ramp.h"
@@ -27,172 +36,156 @@
 #include <math.h>
 #include <string.h>
 
-#define GIMBAL_MOTOR_COUNT            6U
-#define GIMBAL_AXIS_COUNT             3U
-#define GIMBAL_CHASSIS_OMEGA_TIMEOUT_MS 20U
+volatile app_sentry_gimbal_debug_t app_sentry_gimbal_debug;
 
-/* 遥控平移在输入坐标系规划，不依赖轮速估计的自转角速度。 */
 static app_sentry_velocity_ramp_t s_remote_chassis_ramp;
-
-/** 云台电机在反馈表和发送电流帧中的索引。 */
-enum {
-    MOTOR_YAW_L  = 0, // 大 yaw GM6020，反馈 ID 0x205。
-    MOTOR_YAW_S  = 1, // 小 yaw GM6020，反馈 ID 0x206。
-    MOTOR_PITCH  = 2, // pitch GM6020，反馈 ID 0x207。
-    MOTOR_FRIC_L = 3, // 左摩擦轮 M3508，反馈 ID 0x201。
-    MOTOR_DISC   = 4, // 拨弹轮 M2006，反馈 ID 0x202。
-    MOTOR_FRIC_R = 5  // 右摩擦轮 M3508，反馈 ID 0x203。
+static app_sentry_gimbal_motor_state_t s_motor_state;
+static app_sentry_gimbal_pose_t s_pose;
+static app_sentry_gimbal_sampling_t s_sampling;
+static app_sentry_gimbal_pitch_ff_t s_pitch_ff = {
+    .bias_lpf = {.cutoff_hz = 0.3f},
+    .dynamic_lpf = {.cutoff_hz = 25.0f},
+    .deadband = 0.05f,
+    .gain = 2000.0f,
+    .limit = 1200.0f,
 };
-
-/** 电机反馈快照、CAN 接收缓冲和电流输出。 */
-typedef struct {
-    drv_motor_data_t feedback[GIMBAL_MOTOR_COUNT]; // 控制循环使用的稳定反馈快照。
-    drv_motor_data_t rx[GIMBAL_MOTOR_COUNT];       // CAN 中断写入的反馈缓冲。
-    uint32_t rx_tick_ms[GIMBAL_AXIS_COUNT];       // 三个云台电机最近一次有效反馈时间。
-    uint8_t rx_valid_mask;                        // 明确区分未收首帧与合法零值。
-    int16_t current[GIMBAL_MOTOR_COUNT];           // 本周期电流输出。
-    float pitch_cur_speed; // Pitch angular speed from motor feedback.
-    lib_lpf_t pitch_speed_lpf; // Pitch speed low-pass filter.
-} app_sentry_gimbal_motor_state_t;
-
-/** 融合 IMU 与编码器得到的云台控制姿态，控制和发送共用此快照。 */
-typedef struct {
-    drv_imu_t *instance;            // IMU 驱动实例。
-    float yaw_cur_angle;            // 当前 yaw 角度，rad。
-    float pitch_cur_angle;          // 当前 pitch 角度，rad。
-    float roll_cur_angle;           // 云台 roll，rad；安装轴映射后为 -IMU pitch。
-    float yaw_gyro;                 // 当前 yaw 陀螺角速度，rad/s。
-    float ahrs_elapsed_s;           // 距上次完整采样的时间，避免 DMA 跳帧时少积分。
-    float ahrs_last_dt_s;           // 最近一次实际融合的 dt，s。
-    uint32_t ahrs_update_count;     // 仅在收到新采样并提交融合时递增。
-    uint32_t ahrs_tick_ms;          // 最近一次消费新 IMU 采样并更新融合的时间。
-    drv_imu_quat_t body_quat;       // 消除固定竖装角后的 IMU 四元数，机体系 -> 世界系。
-    drv_imu_quat_t tx_quat;         // 最近一次 0x233 打包前的云台四元数，含关节补偿。
-    drv_imu_real_t body_gyro;       // 同一机体系角速度，已扣除静态及当前算法的在线零偏。
-    lib_lpf_t yaw_gyro_lpf;         // yaw 角速度低通滤波器。
-} app_sentry_gimbal_imu_state_t;
-
-/** 云台协议输入与控制器内部目标。 */
-typedef struct {
-    app_sentry_gimbal_cmd_t data; // 当前控制输入。
-    float yaw_tar_angle;          // yaw 目标角度，rad。
-    float pitch_tar_angle;        // pitch 目标角度，rad。
-} app_sentry_gimbal_command_state_t;
-
-/** 云台转发给底盘的命令及从底盘收到的角速度。 */
-typedef struct {
-    float vw_cur_speed;                   // 底盘当前对地角速度，rad/s。
-    float yaw_rel_angle;                  // 相机（小 yaw）相对底盘 x 轴的朝向，rad。
-    uint32_t vw_rx_tick_ms;               // 最近一次 0x119 接收时间。
-    uint8_t vw_is_valid;                  // 已收到有效的 0x119 角速度。
-    int16_t vx_tar_speed;                 // 底盘 x 方向目标速度，mm/s。
-    int16_t vy_tar_speed;                 // 底盘 y 方向目标速度，mm/s。
-    int16_t vw_tar_speed;                 // 底盘目标角速度的 0.001 rad/s 协议值。
-    uint8_t emergency_stop;               // 底盘急停状态。
-    app_gimbal_input_source_t input_source;// 当前控制源。
-    uint32_t tx_attempt_count;            // 0x111 发送尝试次数。
-    uint32_t tx_accept_count;             // BSP 已接受次数（含进入软件缓冲）。
-    uint32_t tx_fail_count;               // BSP 拒绝次数。
-    uint32_t tx_can_skip_count;           // CAN 控制源下跳过遥控器发送的次数。
-    uint8_t last_tx_result;               // 最近一次 BSP 结果：0 接受、1 失败。
-} app_sentry_gimbal_chassis_state_t;
-
-/** 需要跨控制周期保存的控制状态。 */
-typedef struct {
-    uint8_t is_ready; // 首次有效反馈完成目标对齐后置位。
-    uint8_t feedback_is_settling;
-    uint32_t feedback_ready_tick_ms; // 本次反馈连续有效的起始时间。
-    uint8_t can_fire_override; // 本次 CAN 模式已由 0x129 接管发射状态。
-    uint32_t can_pose_tick_ms; // 最近一次处理有效 CAN 姿态命令的时间。
-    uint8_t can_pose_is_valid;
-    uint8_t scan_is_active;
-    int8_t scan_pitch_direction; // -1 抬头，+1 低头。
-} app_sentry_gimbal_control_state_t;
-
-/** 云台各控制环 PID 状态。 */
-typedef struct {
-    lib_pid_t yaw_large; // 大 yaw 绝对角度环。
-    lib_pid_t yaw_small; // 小 yaw 绝对角度环。
-    lib_pid_t pitch;   // pitch 角度环。
-    lib_pid_t disc;    // 拨弹轮速度环。
-    lib_pid_t fric_l;  // 左摩擦轮速度环。
-    lib_pid_t fric_r;  // 右摩擦轮速度环。
-} app_sentry_gimbal_pid_state_t;
-
-/**
- * @brief 云台全局调试快照。
- *
- * 保留外部链接便于调试器 Watch 在任意断点查看；不在头文件声明，
- * 不作为模块间访问接口。
- */
-typedef struct {
-    app_sentry_gimbal_motor_state_t motor;
-    app_sentry_gimbal_imu_state_t imu;
-    app_sentry_gimbal_command_state_t command;
-    app_sentry_gimbal_chassis_state_t chassis;
-    app_sentry_gimbal_control_state_t control;
-    app_sentry_gimbal_pid_state_t pid;
-} app_sentry_gimbal_debug_t;
-
-app_sentry_gimbal_debug_t app_sentry_gimbal_debug = {
-    .chassis = {
-        .input_source = APP_GIMBAL_INPUT_CAN,
-    },
+static app_sentry_gimbal_command_state_t s_command_state;
+static app_sentry_gimbal_chassis_state_t s_chassis_state = {
+    .input_source = APP_GIMBAL_INPUT_CAN,
 };
+static app_sentry_gimbal_startup_t s_startup;
+static app_sentry_gimbal_tx_stats_t s_chassis_tx_stats;
+static app_sentry_gimbal_chassis_feedback_t s_chassis_feedback = {.timeout_ms = 20U};
+static lib_pid_t s_pid_yaw_large;
+static lib_pid_t s_pid_yaw_small;
+static app_sentry_yaw_lq_state_t s_yaw_lq;
+static lib_lpf_t s_yaw_small_rate_lpf;
+#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+#ifndef SENTRY_YAW_ESO_CONFIG_HEADER
+#define SENTRY_YAW_ESO_CONFIG_HEADER "app_sentry_yaw_eso_config.h"
+#endif
+#include SENTRY_YAW_ESO_CONFIG_HEADER
+static app_sentry_yaw_eso_t s_yaw_eso;
+#endif
+static lib_pid_t s_pid_pitch;
+static lib_pid_t s_pid_disc;
+static lib_pid_t s_pid_fric_l;
+static lib_pid_t s_pid_fric_r;
+#if SENTRY_YAW_ID_ENABLE
+#include "identification/app_sentry_yaw_experiment.h"
+static const yaw_experiment_context_t s_yaw_experiment_context={
+    &s_motor_state,&s_pose,&s_sampling,&s_command_state,&s_startup};
+#endif
+#if SENTRY_YAW_ID_ENABLE || SENTRY_UART1_TX_TEST_ENABLE
+#include "identification/app_sentry_yaw_uart.h"
+#endif
 
-#define s_motor_state  app_sentry_gimbal_debug.motor
-#define s_imu_state    app_sentry_gimbal_debug.imu
-#define s_command_state app_sentry_gimbal_debug.command
-#define s_chassis_state app_sentry_gimbal_debug.chassis
-#define s_control_state app_sentry_gimbal_debug.control
-#define s_pid_yaw_large app_sentry_gimbal_debug.pid.yaw_large
-#define s_pid_yaw_small app_sentry_gimbal_debug.pid.yaw_small
-#define s_pid_pitch    app_sentry_gimbal_debug.pid.pitch
-#define s_pid_disc     app_sentry_gimbal_debug.pid.disc
-#define s_pid_fric_l   app_sentry_gimbal_debug.pid.fric_l
-#define s_pid_fric_r   app_sentry_gimbal_debug.pid.fric_r
+/* 仅单向发布副本；控制、通信及中断均只访问上面的独立状态。 */
+static void gimbal_debug_publish(void)
+{
+    uint32_t irq_state = __get_PRIMASK();
 
+    /* 仅复制中断共享状态时屏蔽中断。 */
+    __disable_irq();
+    app_sentry_gimbal_debug.motor = s_motor_state;
+    app_sentry_gimbal_debug.chassis = s_chassis_state;
+    app_sentry_gimbal_debug.chassis_feedback = s_chassis_feedback;
+    __set_PRIMASK(irq_state);
+
+    app_sentry_gimbal_debug.pose = s_pose;
+    app_sentry_gimbal_debug.pitch_ff = s_pitch_ff;
+    app_sentry_gimbal_debug.command = s_command_state;
+    app_sentry_gimbal_debug.startup = s_startup;
+    app_sentry_gimbal_debug.chassis_tx = s_chassis_tx_stats;
+    app_sentry_gimbal_debug.pid.yaw_large = s_pid_yaw_large;
+    app_sentry_gimbal_debug.pid.yaw_small = s_pid_yaw_small;
+    app_sentry_gimbal_debug.yaw_lq = s_yaw_lq;
+#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    app_sentry_gimbal_debug.yaw_eso = s_yaw_eso;
+#endif
+#if SENTRY_YAW_ID_ENABLE
+    app_sentry_gimbal_debug.yaw_id = app_sentry_yaw_experiment_state;
+#endif
+    app_sentry_gimbal_debug.pid.pitch = s_pid_pitch;
+    app_sentry_gimbal_debug.pid.disc = s_pid_disc;
+    app_sentry_gimbal_debug.pid.fric_l = s_pid_fric_l;
+    app_sentry_gimbal_debug.pid.fric_r = s_pid_fric_r;
+}
+
+/** 按当前通道配置发送 VOFA 调试数据。 */
 static void gimbal_vofa_send(void);
-static void pid_init_all(void);//所有PID实例初始化
-static void gimbal_reset(void);//云台PID清零
-static void launcher_reset(void);//发射机构PID清零
+/** 初始化云台、发射机构 PID 及控制滤波器。 */
+static void pid_init_all(void);
+/** 清零电流和控制目标，复位 PID、滤波及启动状态。 */
+static void gimbal_reset(void);
+/** 清零发射机构电流并复位拨弹轮、摩擦轮 PID。 */
+static void launcher_reset(void);
 
+/** 根据控制源更新云台、底盘和发射机构目标。 */
 static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input);
+/** 仅应用 updated_mask 标记的新 CAN 指令；rx 为接收数据快照。 */
 static void gimbal_apply_can_cmd(const app_gimbal_comm_rx_t *rx,
                                  uint8_t updated_mask);
+/** 更新自动巡扫目标，并在 pitch 可达边界处反向。 */
 static void gimbal_scan_update(void);
 
+/** 计算相机相对底盘的平面朝向，返回值单位 rad。 */
 static float gimbal_coord_trans(void);
+/** 通过 CAN1 发送遥控底盘命令或急停；CAN 控制源下跳过。 */
 static void gimbal_send_chassis_cmd(void);
 
+/** 根据 IMU 和关节反馈更新控制姿态、角速度及加速度前馈。 */
 static void imu_fusion(void);
+/** 读取 pitch 编码器相对机械零位的角度，保留电机原始方向，单位 rad。 */
+static float pitch_encoder_angle(void);
 
+/** 按 SENTRY_YAW_ALGORITHM 计算双 yaw 电流，并处理小 yaw 机械限位。 */
 static void yaw_pid_control(void);
+/** 计算 pitch 电流，应用前馈及对地、关节限位。 */
 static void pitch_control(void);
+/** 根据发射模式计算拨弹轮和摩擦轮电流。 */
 static void launch_control(void);
 
+/** 通过 CAN2 发送大 yaw、小 yaw 和 pitch 电机电流。 */
 static void gimbal_can2_tx(void);
+/** 通过 CAN2 发送摩擦轮和拨弹轮电机电流。 */
 static void launcher_can2_tx(void);
+/** 通过 CAN1 发送云台角度、角速度及姿态四元数。 */
 static void gimbal_can1_tx(void);
 
+/** CAN2 电机反馈回调：解析反馈并更新接收新鲜度。 */
 static void on_motor_feedback(uint32_t std_id, uint8_t *data, uint8_t len);
+/** CAN1 底盘角速度回调：校验数据并记录接收时间。 */
 static void on_chassis_omega_feedback(uint32_t std_id, uint8_t *data, uint8_t len);
 void app_sentry_gimbal_init(drv_imu_t *imu)
 {
-    s_imu_state.instance = imu;
-    s_imu_state.ahrs_elapsed_s = 0.0f;
-    s_imu_state.ahrs_last_dt_s = 0.0f;
-    s_imu_state.ahrs_update_count = 0U;
-    s_imu_state.ahrs_tick_ms = 0U;
+#if SENTRY_YAW_ID_ENABLE || SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    bsp_tim_tick_us_start();
+#endif
+#if SENTRY_YAW_ID_ENABLE || SENTRY_UART1_TX_TEST_ENABLE
+    yaw_experiment_uart_init();
+#endif
+#if SENTRY_YAW_ID_ENABLE
+    app_sentry_yaw_experiment_init();
+#endif
+    s_sampling.instance = imu;
+    s_sampling.ahrs_elapsed_s = 0.0f;
+    s_sampling.is_valid = 0U;
+    s_sampling.ahrs_tick_ms = 0U;
     s_motor_state.rx_valid_mask = 0U;
-    s_control_state.can_pose_is_valid = 0U;
-    s_control_state.scan_is_active = 0U;
+    s_command_state.can.pose_is_valid = 0U;
+    s_command_state.scan.is_active = 0U;
     if (imu) {
-        /* 先消除板子竖装的固定旋转，再沿用等效水平 IMU 的云台轴映射。 */
-        drv_imu_set_mounting(imu, IMU_MOUNT_ROLL_DEG, IMU_MOUNT_PITCH_DEG, IMU_MOUNT_YAW_DEG);
+        /* 本车的机械安装方向由本模块配置；驱动用坐标旋转补偿 */
+        drv_imu_set_mounting(imu, 0.0f, -90.0f, 0.0f);
         /* 云台轴映射依赖此分解约定；不使用驱动的其他欧拉角模式。 */
         drv_imu_set_euler_mode(imu, DRV_IMU_EULER_XYZ);
-        drv_imu_get_body_quat(imu, &s_imu_state.body_quat);
+        drv_imu_mag_config_t mag_config;
+        drv_imu_mag_default_config(&mag_config);
+        /* DJI C 板参考：IST8310 -> BMI088 原始轴为 (-y, x, z)。
+         * 完成实板轴向与硬/软铁标定后，填写参数并将 calibrated 置 1。 */
+        mag_config.sensor_to_imu = (drv_imu_quat_t){0.70710678f, 0.0f, 0.0f, 0.70710678f};
+        (void)drv_imu_mag_configure(imu, &mag_config);
     }
     pid_init_all();
     gimbal_reset();
@@ -211,31 +204,42 @@ void app_sentry_gimbal_init(drv_imu_t *imu)
                                  on_motor_feedback);
     bsp_can_rx_reg(&hcan1, APP_CHASSIS_CAN_ID_OMEGA_FEEDBACK,
                                  on_chassis_omega_feedback);
-
+    gimbal_debug_publish();
 }
 
 void app_gimbal_ahrs_update(float dt)
 {
     uint8_t has_new_snapshot;
 
-    if (!s_imu_state.instance || !isfinite(dt) || dt <= 0.0f || dt > 0.1f) {
+    if (!s_sampling.instance || !isfinite(dt) || dt <= 0.0f || dt > 0.1f) {
         return;
     }
-    s_imu_state.ahrs_elapsed_s = fminf(s_imu_state.ahrs_elapsed_s + dt, 0.1f);
-    has_new_snapshot = drv_imu_port_snapshot_update(s_imu_state.instance);
+    s_sampling.ahrs_elapsed_s = fminf(s_sampling.ahrs_elapsed_s + dt, 0.1f);
+    has_new_snapshot = drv_imu_port_snapshot_update(s_sampling.instance);
     drv_imu_port_async_start();
     if (has_new_snapshot) {
-        drv_imu_data_convert(s_imu_state.instance);
-        drv_imu_update(s_imu_state.instance, s_imu_state.ahrs_elapsed_s);
-        s_imu_state.ahrs_last_dt_s = s_imu_state.ahrs_elapsed_s;
-        s_imu_state.ahrs_update_count++;
-        s_imu_state.ahrs_tick_ms = bsp_tim_get_tick_ms();
-        s_imu_state.ahrs_elapsed_s = 0.0f;
+        drv_imu_data_convert(s_sampling.instance);
+        drv_imu_update(s_sampling.instance, s_sampling.ahrs_elapsed_s);
+        drv_mag_snapshot_t mag;
+        uint32_t now_ms = bsp_tim_get_tick_ms();
+        if (drv_mag_port_read_snapshot(&mag) && mag.online && mag.valid
+            && !mag.sample.overrun && !mag.sample.field_interrupt) {
+            drv_imu_real_t field = {mag.sample.x_uT, mag.sample.y_uT, mag.sample.z_uT};
+            (void)drv_imu_mag_update(s_sampling.instance, &field, mag.last_update_ms, now_ms);
+        } else {
+            (void)drv_imu_mag_update(s_sampling.instance, NULL, 0U, now_ms);
+        }
+        s_sampling.is_valid = 1U;
+        s_sampling.ahrs_tick_ms = bsp_tim_get_tick_ms();
+        s_sampling.ahrs_elapsed_s = 0.0f;
     }
 }
 
 void app_sentry_gimbal_ctrl_1khz(void)
 {
+#if SENTRY_UART1_TX_TEST_ENABLE
+    yaw_experiment_uart_test_1khz();
+#endif
     app_gimbal_dbus_input_t input = {
         /* 未连接 DBUS 时默认使用 CAN，姿态命令空闲时允许自动巡扫。 */
         .source = APP_GIMBAL_INPUT_CAN,
@@ -259,73 +263,105 @@ void app_sentry_gimbal_ctrl_1khz(void)
 
     (void)app_gimbal_comm_dbus_rx(&input);
     /* 首帧尚未到达的全零结构体也是有限数，不能据此使能闭环。 */
-    if (!feedback_is_ready || !s_imu_state.instance
-        || s_imu_state.ahrs_last_dt_s <= 0.0f
-        || (uint32_t)(now - s_imu_state.ahrs_tick_ms)
+    if (!feedback_is_ready || !s_sampling.instance
+        || !s_sampling.is_valid
+        || (uint32_t)(now - s_sampling.ahrs_tick_ms)
             >= SENTRY_GIMBAL_FEEDBACK_TIMEOUT_MS) {
+#if SENTRY_YAW_ID_ENABLE
+        app_sentry_yaw_experiment_prepare(&s_yaw_experiment_context,&input, 0U);
+#endif
         gimbal_reset();
         gimbal_can2_tx();
+        gimbal_debug_publish();
         return;
     }
 
     s_motor_state.pitch_cur_speed = lib_lpf_update(
         &s_motor_state.pitch_speed_lpf,
-        lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_PITCH].speed),
+        -lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_PITCH].speed),
         0.001f);
 
     imu_fusion();
+#if SENTRY_YAW_ID_ENABLE
+    app_sentry_yaw_experiment_prepare(&s_yaw_experiment_context,&input, 1U);
+#endif
 
-    if (!isfinite(s_imu_state.yaw_cur_angle) || !isfinite(s_imu_state.pitch_cur_angle)
-        || !isfinite(s_imu_state.yaw_gyro) || !isfinite(s_motor_state.pitch_cur_speed)) {
+    if (!isfinite(s_pose.euler.yaw) || !isfinite(s_pose.euler.pitch)
+        || !isfinite(s_pose.yaw_rate) || !isfinite(s_motor_state.pitch_cur_speed)) {
         gimbal_reset();
 
         gimbal_can2_tx();
+        gimbal_debug_publish();
         return;
     }
     /* 新鲜采样不等于滤波历史已建立；VQF 启动平均期间只更新姿态，不使能电机。 */
-    if (!drv_imu_filter_is_ready(s_imu_state.instance)) {
+    if (!drv_imu_filter_is_ready(s_sampling.instance)) {
         gimbal_reset();
         gimbal_can2_tx();
+        gimbal_debug_publish();
         return;
     }
     if (input.source == APP_GIMBAL_INPUT_ESTOP) {
         gimbal_update_cmd(&input);
         gimbal_reset();
         gimbal_can2_tx();
+        gimbal_debug_publish();
         return;
     }
-    if (!s_control_state.is_ready) {
-        if (!s_control_state.feedback_is_settling) {
-            s_control_state.feedback_is_settling = 1U;
-            s_control_state.feedback_ready_tick_ms = now;
+    if (!s_startup.is_ready) {
+        if (!s_startup.is_settling) {
+            s_startup.is_settling = 1U;
+            s_startup.ready_tick_ms = now;
         }
-        if ((uint32_t)(now - s_control_state.feedback_ready_tick_ms)
+        if ((uint32_t)(now - s_startup.ready_tick_ms)
             < SENTRY_GIMBAL_STARTUP_WAIT_MS) {
             gimbal_can2_tx();
+            gimbal_debug_publish();
             return;
         }
-        s_command_state.yaw_tar_angle = s_imu_state.yaw_cur_angle;
-        s_command_state.pitch_tar_angle = s_imu_state.pitch_cur_angle;
+        s_command_state.yaw_tar_angle = s_pose.euler.yaw;
+        s_command_state.pitch_tar_angle = s_pose.euler.pitch;
         lib_pid_reset(&s_pid_yaw_large);
         lib_pid_reset(&s_pid_yaw_small);
+        memset(&s_yaw_lq, 0, sizeof(s_yaw_lq));
+
+#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    app_sentry_yaw_eso_reset(&s_yaw_eso);
+#endif
         lib_pid_reset(&s_pid_pitch);
-        s_control_state.is_ready = 1U;
+        s_startup.is_ready = 1U;
         /* 与急停恢复相同：先对齐真实姿态，下个周期再接收命令并输出。 */
         gimbal_can2_tx();
+        gimbal_debug_publish();
         return;
     }
     gimbal_update_cmd(&input);
+#if SENTRY_YAW_ID_ENABLE
+    if (app_sentry_yaw_id_holding(&app_sentry_yaw_experiment_state)) {
+        s_command_state.yaw_tar_angle = app_sentry_yaw_experiment_state.reference_yaw;
+        s_command_state.pitch_tar_angle = app_sentry_yaw_experiment_state.reference_pitch;
+        s_command_state.data.yaw_tar_speed = 0.0f;
+        s_command_state.data.pitch_tar_speed = 0.0f;
+        s_chassis_state.vx_tar_speed = s_chassis_state.vy_tar_speed = s_chassis_state.vw_tar_speed = 0;
+    }
+#endif
 
     yaw_pid_control();
 
     pitch_control();
 
     gimbal_can2_tx();
+    gimbal_debug_publish();
+}
+
+uint8_t app_sentry_gimbal_is_ready(void)
+{
+    return s_startup.is_ready && !s_chassis_state.emergency_stop;
 }
 
 void app_sentry_launcher_ctrl_200hz(void)
 {
-    if (!s_control_state.is_ready || s_chassis_state.emergency_stop) {
+    if (!s_startup.is_ready || s_chassis_state.emergency_stop || SENTRY_YAW_ID_ENABLE) {
         launcher_reset();
 
     } else {
@@ -334,17 +370,20 @@ void app_sentry_launcher_ctrl_200hz(void)
     launcher_can2_tx();
 
     gimbal_vofa_send();
+    gimbal_debug_publish();
 }
 
 void app_sentry_gimbal_status_tx_200hz(void)
 {
     /* 姿态反馈由固定周期调度，不依赖小电脑/CAN 控制源或发射机构状态。 */
     gimbal_can1_tx();
+    gimbal_debug_publish();
 }
 
 void app_sentry_gimbal_chassis_tx_200hz(void)
 {
     gimbal_send_chassis_cmd();
+    gimbal_debug_publish();
 }
 
 static void on_motor_feedback(uint32_t std_id, uint8_t *data,
@@ -368,7 +407,11 @@ static void on_motor_feedback(uint32_t std_id, uint8_t *data,
         if (angle >= 8192U) {
             return;
         }
-        drv_motor_solve_dji(data, &s_motor_state.rx[motor_index]);
+        drv_motor_data_t decoded = {0};
+        drv_motor_solve_dji(data, &decoded);
+        s_motor_state.rx[motor_index].angle = decoded.angle;
+        s_motor_state.rx[motor_index].speed = decoded.speed;
+        s_motor_state.rx[motor_index].current = decoded.current;
         if (motor_index < GIMBAL_AXIS_COUNT) {
             s_motor_state.rx_tick_ms[motor_index] = bsp_tim_get_tick_ms();
             s_motor_state.rx_valid_mask |= (uint8_t)(1U << motor_index);
@@ -391,32 +434,36 @@ static void on_chassis_omega_feedback(uint32_t std_id, uint8_t *data,
         return;
     }
 
-    s_chassis_state.vw_cur_speed = omega_z;
-    s_chassis_state.vw_rx_tick_ms = bsp_tim_get_tick_ms();
-    s_chassis_state.vw_is_valid = 1U;
+    s_chassis_feedback.vw_cur_speed = omega_z;
+    s_chassis_feedback.vw_rx_tick_ms = bsp_tim_get_tick_ms();
+    s_chassis_feedback.vw_is_valid = 1U;
 }
 
 /* 私有函数实现。 */
 
 static void pid_init_all(void)
 {
+    s_pitch_ff.current = 0.0f;
     lib_pid_init(&s_pid_yaw_large, 29000.0f, 2000.0f, 7300.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
     lib_pid_init(&s_pid_yaw_small, 32000.0f, 2100.0f, 2100.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
-    lib_pid_init(&s_pid_pitch, 20000.0f, 1000.0f, 1200.0f, 3800.0f, 0.0f,
+    lib_pid_init(&s_pid_pitch, 35000.0f, 1000.0f, 900.0f, 3800.0f, 0.0f,
                  5000.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
-    //p100 d0.3    p40 i250
-    /* Disc feedforward: unity gain, with a +/-3000 current-command limit. */
-    lib_pid_init(&s_pid_disc,85.0f, 150.0f, 0.0f, 1.0f, 0.0f,
+    //kp26000.0f ki1000.0f kd900.0f kff_g3800.0f max_ff_g5000.0f
+    /* 拨弹轮前馈增益为 1，电流指令限幅为 ±3000。 */
+    lib_pid_init(&s_pid_disc, 85.0f, 150.0f, 0.0f, 1.0f, 0.0f,
                  3000.0f, 0.0f, DRV_MOTOR_M2006_CURRENT_MIN, DRV_MOTOR_M2006_CURRENT_MAX, 7000.0f);
     lib_pid_init(&s_pid_fric_l, 15.0f, 1.0f, 0.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, 1000.0f);
     lib_pid_init(&s_pid_fric_r, 15.0f, 1.0f, 0.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, 1000.0f);
 
-    lib_lpf_init(&s_imu_state.yaw_gyro_lpf, 25.0f);
+    lib_lpf_init(&s_sampling.yaw_rate_lpf, 25.0f);
+    lib_lpf_init(&s_yaw_small_rate_lpf,25.0f);
     lib_lpf_init(&s_motor_state.pitch_speed_lpf, 25.0f);
+    lib_lpf_init(&s_pitch_ff.bias_lpf, s_pitch_ff.bias_lpf.cutoff_hz);
+    lib_lpf_init(&s_pitch_ff.dynamic_lpf, s_pitch_ff.dynamic_lpf.cutoff_hz);
 }
 static void launcher_reset(void)
 {
@@ -431,6 +478,10 @@ static void launcher_reset(void)
 static void gimbal_reset(void)
 {
     s_remote_chassis_ramp = (app_sentry_velocity_ramp_t){0};
+    lib_lpf_init(&s_yaw_small_rate_lpf,25.0f);
+#if SENTRY_YAW_ID_ENABLE
+    app_sentry_yaw_id_abort(&app_sentry_yaw_experiment_state, YAW_ID_GUARD);
+#endif
     memset(s_motor_state.current, 0, sizeof(s_motor_state.current));
     s_command_state.data.fire = APP_SENTRY_FIRE_OFF;
     s_command_state.data.yaw_tar_speed = 0.0f;
@@ -440,15 +491,25 @@ static void gimbal_reset(void)
     s_chassis_state.vw_tar_speed = 0;
     s_chassis_state.input_source = APP_GIMBAL_INPUT_ESTOP;
     s_chassis_state.emergency_stop = 1U;
-    s_control_state.is_ready = 0U;
-    s_control_state.feedback_is_settling = 0U;
-    s_control_state.can_fire_override = 0U;
-    s_control_state.can_pose_is_valid = 0U;
-    s_control_state.scan_is_active = 0U;
+    s_startup.is_ready = 0U;
+    s_pitch_ff.bias_lpf.initialized = 0U;
+    s_pitch_ff.bias_lpf.out = 0.0f;
+    s_pitch_ff.dynamic_lpf.initialized = 0U;
+    s_pitch_ff.dynamic_lpf.out = 0.0f;
+    s_pitch_ff.current = 0.0f;
+    s_startup.is_settling = 0U;
+    s_command_state.can.fire_override = 0U;
+    s_command_state.can.pose_is_valid = 0U;
+    s_command_state.scan.is_active = 0U;
     lib_pid_reset(&s_pid_yaw_large);
     lib_pid_reset(&s_pid_yaw_small);
+    memset(&s_yaw_lq, 0, sizeof(s_yaw_lq));
+
+#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    app_sentry_yaw_eso_reset(&s_yaw_eso);
+#endif
     lib_pid_reset(&s_pid_pitch);
-    lib_lpf_init(&s_imu_state.yaw_gyro_lpf, 25.0f);
+    lib_lpf_init(&s_sampling.yaw_rate_lpf, 25.0f);
     lib_lpf_init(&s_motor_state.pitch_speed_lpf, 25.0f);
     launcher_reset();
 }
@@ -469,15 +530,20 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
         /* 切换后等待新 CAN 帧；遥控模式则立即按当前 S1 挡位控制发射。 */
         updated_mask = 0U;
         s_command_state.data.fire = APP_SENTRY_FIRE_OFF;
-        s_control_state.can_fire_override = 0U;
-        s_control_state.can_pose_is_valid = 0U;
-        s_control_state.scan_is_active = 0U;
+        s_command_state.can.fire_override = 0U;
+        s_command_state.can.pose_is_valid = 0U;
+        s_command_state.scan.is_active = 0U;
         s_command_state.data.yaw_tar_speed = 0.0f;
         s_command_state.data.pitch_tar_speed = 0.0f;
-        s_command_state.yaw_tar_angle = s_imu_state.yaw_cur_angle;
-        s_command_state.pitch_tar_angle = s_imu_state.pitch_cur_angle;
+        s_command_state.yaw_tar_angle = s_pose.euler.yaw;
+        s_command_state.pitch_tar_angle = s_pose.euler.pitch;
         lib_pid_reset(&s_pid_yaw_large);
         lib_pid_reset(&s_pid_yaw_small);
+        memset(&s_yaw_lq, 0, sizeof(s_yaw_lq));
+
+#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    app_sentry_yaw_eso_reset(&s_yaw_eso);
+#endif
         lib_pid_reset(&s_pid_pitch);
         launcher_reset();
     }
@@ -499,21 +565,26 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
         s_command_state.data.pitch_tar_speed = 0.0f;
         if ((updated_mask & pose_mask) != 0U) {
             /* 增量命令从当前实际姿态接管，不能继续累加巡扫的跟踪误差。 */
-            if (s_control_state.scan_is_active) {
-                s_command_state.yaw_tar_angle = s_imu_state.yaw_cur_angle;
-                s_command_state.pitch_tar_angle = s_imu_state.pitch_cur_angle;
+            if (s_command_state.scan.is_active) {
+                s_command_state.yaw_tar_angle = s_pose.euler.yaw;
+                s_command_state.pitch_tar_angle = s_pose.euler.pitch;
                 lib_pid_reset(&s_pid_yaw_large);
                 lib_pid_reset(&s_pid_yaw_small);
+                memset(&s_yaw_lq, 0, sizeof(s_yaw_lq));
+
+#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    app_sentry_yaw_eso_reset(&s_yaw_eso);
+#endif
                 lib_pid_reset(&s_pid_pitch);
             }
-            s_control_state.can_pose_tick_ms = bsp_tim_get_tick_ms();
-            s_control_state.can_pose_is_valid = 1U;
-            s_control_state.scan_is_active = 0U;
+            s_command_state.can.pose_tick_ms = bsp_tim_get_tick_ms();
+            s_command_state.can.pose_is_valid = 1U;
+            s_command_state.scan.is_active = 0U;
         }
         gimbal_apply_can_cmd(&can_rx, updated_mask);
-        if (SENTRY_GIMBAL_SCAN_ENABLE
-            && (!s_control_state.can_pose_is_valid
-                || (uint32_t)(bsp_tim_get_tick_ms() - s_control_state.can_pose_tick_ms)
+        if (SENTRY_GIMBAL_SCAN_ENABLE && !SENTRY_YAW_ID_ENABLE
+            && (!s_command_state.can.pose_is_valid
+                || (uint32_t)(bsp_tim_get_tick_ms() - s_command_state.can.pose_tick_ms)
                     >= SENTRY_GIMBAL_CAN_POSE_TIMEOUT_MS)) {
             gimbal_scan_update();
         }
@@ -522,20 +593,18 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
 
     s_command_state.data.mode = APP_SENTRY_GIMBAL_MODE_SPEED;
     s_command_state.data.fire = input->launcher_mode;
-    s_command_state.data.yaw_tar_speed = input->yaw_rate_norm * SENTRY_GIMBAL_YAW_TAR_SPEED_MAX;
-    s_command_state.data.pitch_tar_speed = input->pitch_rate_norm * SENTRY_GIMBAL_PITCH_TAR_SPEED_MAX;
+    s_command_state.data.yaw_tar_speed = -input->yaw_rate_norm * SENTRY_GIMBAL_YAW_TAR_SPEED_MAX;
+    s_command_state.data.pitch_tar_speed = -input->pitch_rate_norm * SENTRY_GIMBAL_PITCH_TAR_SPEED_MAX;
 
     float vx_gimbal_tar_speed = input->chassis_vx_norm * SENTRY_CHASSIS_VX_TAR_SPEED_MAX;
     float vy_gimbal_tar_speed = input->chassis_vy_norm * SENTRY_CHASSIS_VY_TAR_SPEED_MAX;
     app_sentry_velocity_ramp_update_for_motion(&s_remote_chassis_ramp,
         vx_gimbal_tar_speed, vy_gimbal_tar_speed,
         input->chassis_omega_norm * SENTRY_CHASSIS_VW_TAR_SPEED_MAX, 0.001f);
-    float camera_yaw_rel_angle = gimbal_coord_trans();
     float vx_chassis_tar_speed;
     float vy_chassis_tar_speed;
     app_sentry_gimbal_velocity_to_chassis(s_remote_chassis_ramp.x, s_remote_chassis_ramp.y,
                                           &vx_chassis_tar_speed, &vy_chassis_tar_speed);
-    s_chassis_state.yaw_rel_angle = camera_yaw_rel_angle;
     s_chassis_state.vx_tar_speed = (int16_t)lroundf(vx_chassis_tar_speed);
     s_chassis_state.vy_tar_speed = (int16_t)lroundf(vy_chassis_tar_speed);
     s_chassis_state.vw_tar_speed = (int16_t)lroundf(input->chassis_omega_norm
@@ -548,13 +617,18 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
 
 static void gimbal_scan_update(void)
 {
-    if (!s_control_state.scan_is_active) {
-        s_command_state.yaw_tar_angle = s_imu_state.yaw_cur_angle;
-        s_command_state.pitch_tar_angle = s_imu_state.pitch_cur_angle;
-        s_control_state.scan_pitch_direction = -1;
-        s_control_state.scan_is_active = 1U;
+    if (!s_command_state.scan.is_active) {
+        s_command_state.yaw_tar_angle = s_pose.euler.yaw;
+        s_command_state.pitch_tar_angle = s_pose.euler.pitch;
+        s_command_state.scan.pitch_increasing = 0U;
+        s_command_state.scan.is_active = 1U;
         lib_pid_reset(&s_pid_yaw_large);
         lib_pid_reset(&s_pid_yaw_small);
+        memset(&s_yaw_lq, 0, sizeof(s_yaw_lq));
+
+#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    app_sentry_yaw_eso_reset(&s_yaw_eso);
+#endif
         lib_pid_reset(&s_pid_pitch);
         return; /* 切入时只对齐目标，下个控制周期再推进。 */
     }
@@ -564,31 +638,29 @@ static void gimbal_scan_update(void)
     s_command_state.yaw_tar_angle = lib_rad_norm(s_command_state.yaw_tar_angle
         + SENTRY_GIMBAL_SCAN_YAW_SPEED * 0.001f);
 
-    float joint_angle = lib_enc13_relative_rad(
-        s_motor_state.feedback[MOTOR_PITCH].angle, SENTRY_GIMBAL_PITCH_ZERO);
-    float platform_pitch = s_imu_state.pitch_cur_angle - joint_angle;
+    float platform_pitch = s_pose.euler.pitch + pitch_encoder_angle();
     float pitch_min = fmaxf(SENTRY_GIMBAL_SCAN_PITCH_MIN,
-                            platform_pitch + SENTRY_GIMBAL_PITCH_JOINT_MIN);
+                            platform_pitch - SENTRY_GIMBAL_PITCH_JOINT_MAX);
     float pitch_max = fminf(SENTRY_GIMBAL_SCAN_PITCH_MAX,
-                            platform_pitch + SENTRY_GIMBAL_PITCH_JOINT_MAX);
+                            platform_pitch - SENTRY_GIMBAL_PITCH_JOINT_MIN);
     if (pitch_min >= pitch_max) {
         /* 对地与关节范围没有交集时，交给 pitch_control 的现有限位处理。 */
-        s_command_state.pitch_tar_angle = s_imu_state.pitch_cur_angle;
+        s_command_state.pitch_tar_angle = s_pose.euler.pitch;
         return;
     }
 
     float pitch_target = s_command_state.pitch_tar_angle
-        + (float)s_control_state.scan_pitch_direction * SENTRY_GIMBAL_SCAN_PITCH_SPEED * 0.001f;
+        + (s_command_state.scan.pitch_increasing ? SENTRY_GIMBAL_SCAN_PITCH_SPEED : -SENTRY_GIMBAL_SCAN_PITCH_SPEED) * 0.001f;
     if (pitch_target <= pitch_min) {
         pitch_target = pitch_min;
-        s_control_state.scan_pitch_direction = 1;
+        s_command_state.scan.pitch_increasing = 1U;
     } else if (pitch_target >= pitch_max) {
         pitch_target = pitch_max;
-        s_control_state.scan_pitch_direction = -1;
+        s_command_state.scan.pitch_increasing = 0U;
     }
     s_command_state.pitch_tar_angle = pitch_target;
     s_command_state.data.pitch_tar_speed =
-        (float)s_control_state.scan_pitch_direction * SENTRY_GIMBAL_SCAN_PITCH_SPEED;
+        (s_command_state.scan.pitch_increasing ? SENTRY_GIMBAL_SCAN_PITCH_SPEED : -SENTRY_GIMBAL_SCAN_PITCH_SPEED);
 }
 
 static void gimbal_apply_can_cmd(const app_gimbal_comm_rx_t *rx,
@@ -615,14 +687,13 @@ static void gimbal_apply_can_cmd(const app_gimbal_comm_rx_t *rx,
         s_command_state.yaw_tar_angle = lib_rad_norm(rx->angle_shoot.yaw_abs);
         s_command_state.pitch_tar_angle = rx->angle_shoot.pitch_abs;
     }
-    if (!s_control_state.can_fire_override
-        && (updated_mask & (APP_GIMBAL_COMM_UPDATE_ANGLE_NO_SHOOT
-                            | APP_GIMBAL_COMM_UPDATE_ANGLE_SHOOT))) {
+    if (!s_command_state.can.fire_override
+        && (updated_mask & APP_GIMBAL_COMM_UPDATE_ANGLE_SHOOT)) {
         s_command_state.data.fire = APP_SENTRY_FIRE_ON;
     }
     if (updated_mask & APP_GIMBAL_COMM_UPDATE_SHOOT) {
         /* 显式发射指令保持有效，直到再次收到 0x129 或退出当前 CAN 模式。 */
-        s_control_state.can_fire_override = 1U;
+        s_command_state.can.fire_override = 1U;
         if (rx->shoot.shoot_switch == 0xFFU && rx->shoot.retreat == 0x00U) s_command_state.data.fire = APP_SENTRY_FIRE_ON;
         else if (rx->shoot.shoot_switch == 0xFFU && rx->shoot.retreat == 0xFFU) s_command_state.data.fire = APP_SENTRY_FIRE_FIR;
         else if (rx->shoot.shoot_switch == 0x00U && rx->shoot.retreat == 0xFFU) s_command_state.data.fire = APP_SENTRY_FIRE_REVERSE;
@@ -663,7 +734,7 @@ static void gimbal_send_chassis_cmd(void)
 {
     uint8_t data[8] = {0};
     if (s_chassis_state.input_source == APP_GIMBAL_INPUT_CAN) {
-        s_chassis_state.tx_can_skip_count++;
+        s_chassis_tx_stats.tx_can_skip_count++;
         return;
     }
     int16_t vx = s_chassis_state.emergency_stop ? SENTRY_CHASSIS_ESTOP
@@ -672,41 +743,162 @@ static void gimbal_send_chassis_cmd(void)
     memcpy(data, &vx, sizeof(vx));
     memcpy(data + 2, &s_chassis_state.vy_tar_speed, sizeof(s_chassis_state.vy_tar_speed));
     memcpy(data + 4, &s_chassis_state.vw_tar_speed, sizeof(s_chassis_state.vw_tar_speed));
-    s_chassis_state.tx_attempt_count++;
-    s_chassis_state.last_tx_result = bsp_can_tx(&hcan1, APP_CHASSIS_CAN_ID_SPEED_CMD, data);
-    if (s_chassis_state.last_tx_result == 0U) {
-        s_chassis_state.tx_accept_count++;
+    s_chassis_tx_stats.tx_attempt_count++;
+    uint8_t result = bsp_can_tx(&hcan1, APP_CHASSIS_CAN_ID_SPEED_CMD, data);
+    s_chassis_tx_stats.last_tx_result = result;
+    if (result == 0U) {
+        s_chassis_tx_stats.tx_accept_count++;
     } else {
-        s_chassis_state.tx_fail_count++;
+        s_chassis_tx_stats.tx_fail_count++;
     }
+}
+
+static float pitch_encoder_angle(void)
+{
+    return lib_enc13_relative_rad(
+        s_motor_state.feedback[MOTOR_PITCH].angle, SENTRY_GIMBAL_PITCH_ZERO);
 }
 
 static void imu_fusion(void)
 {
-    if (!s_imu_state.instance) {
+    if (!s_sampling.instance) {
         return;
     }
-    drv_imu_quat_to_euler(s_imu_state.instance);
-    drv_imu_get_body_quat(s_imu_state.instance, &s_imu_state.body_quat);
+    drv_imu_quat_to_euler(s_sampling.instance);
 
-    s_imu_state.yaw_cur_angle = lib_deg_to_rad(s_imu_state.instance->euler.yaw);
+    s_pose.euler.yaw = lib_deg_to_rad(s_sampling.instance->euler.yaw);
 
-    float pitch_cur_angle = lib_get_shortest_path(
-        lib_enc_conv((float)s_motor_state.feedback[MOTOR_PITCH].angle, LIB_ENC13_TO_RAD),
-        lib_enc_conv((float)SENTRY_GIMBAL_PITCH_ZERO, LIB_ENC13_TO_RAD));
-    s_imu_state.pitch_cur_angle = lib_deg_to_rad(s_imu_state.instance->euler.roll) + pitch_cur_angle;
+    s_pose.euler.pitch = lib_deg_to_rad(s_sampling.instance->euler.roll)
+        - pitch_encoder_angle();
     /* 此处 euler 已消除固定竖装角：等效水平 IMU x 对应云台 y，y 对应云台 -x。
      * 默认 IMU 欧拉角分解映射到云台 ZYX 后，roll = -IMU pitch。
-     * pitch 保留平台倾角 + 俯仰关节编码器的原有补偿模型。 */
-    s_imu_state.roll_cur_angle = -lib_deg_to_rad(s_imu_state.instance->euler.pitch);
+     * pitch 按平台倾角减去俯仰关节编码器相对零位角进行补偿。 */
+    s_pose.euler.roll = -lib_deg_to_rad(s_sampling.instance->euler.pitch);
 
-    drv_imu_get_body_gyro(s_imu_state.instance, &s_imu_state.body_gyro);
-    s_imu_state.yaw_gyro = lib_lpf_update(&s_imu_state.yaw_gyro_lpf, s_imu_state.body_gyro.z, 0.001f);
+    drv_imu_real_t body_gyro;
+    drv_imu_get_body_gyro(s_sampling.instance, &body_gyro);
+    s_pose.yaw_rate = lib_lpf_update(&s_sampling.yaw_rate_lpf, body_gyro.z, 0.001f);
+
+    drv_imu_real_t body_acc;
+    drv_imu_get_body_acc(s_sampling.instance, &body_acc);
+    const float acc_y_raw = body_acc.y;
+    const float acc_bias = lib_lpf_update(
+        &s_pitch_ff.bias_lpf, acc_y_raw, 0.001f);
+    const float acc_dynamic = acc_y_raw - acc_bias;
+    const float acc_smoothed = lib_lpf_update(
+        &s_pitch_ff.dynamic_lpf, acc_dynamic, 0.001f);
+
+    const float acc_deadband = isfinite(s_pitch_ff.deadband)
+        ? lib_clamp(s_pitch_ff.deadband, 0.0f, 1.0f)
+        : 0.0f;
+    float acc_shaped;
+    if (fabsf(acc_smoothed) <= acc_deadband) {
+        acc_shaped = 0.0f;
+    } else {
+        acc_shaped = copysignf(
+            fabsf(acc_smoothed) - acc_deadband,
+            acc_smoothed);
+    }
+
+    const float acc_ff_gain = isfinite(s_pitch_ff.gain)
+        ? lib_clamp(s_pitch_ff.gain, -10000.0f, 10000.0f)
+        : 0.0f;
+    const float acc_ff_limit = isfinite(s_pitch_ff.limit)
+        ? lib_clamp(s_pitch_ff.limit, 0.0f, 7000.0f)
+        : 0.0f;
+    s_pitch_ff.current = lib_clamp(
+        acc_ff_gain * acc_shaped,
+        -acc_ff_limit, acc_ff_limit);
+
+}
+
+/* 参数校验只检查部署格式；稳定性/可控性在离线设计与实车验证中检查。 */
+static inline uint8_t yaw_lq_config_valid(const app_sentry_yaw_lq_config_t *cfg)
+{
+    if (!cfg->gains_ready) return 0U;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!isfinite(cfg->integral_limit[i]) || cfg->integral_limit[i] <= 0.0f)
+            return 0U;
+        for (unsigned j = 0; j < 4; ++j)
+            if (!isfinite(cfg->k_lqr[i][j])) return 0U;
+        for (unsigned j = 0; j < 6; ++j)
+            if (!isfinite(cfg->k_lqi[i][j])) return 0U;
+    }
+    /* 运行时只使用 K；Q/R 是设计记录，不在 MCU 上求解。 */
+    return 1U;
+}
+
+static inline uint8_t yaw_lq_feedback(const app_sentry_yaw_lq_config_t *cfg,
+                               app_sentry_yaw_lq_state_t *state)
+{
+    for (unsigned j = 0; j < 4; ++j)
+        if (!isfinite(state->x[j])) goto fault;
+    for (unsigned j = 0; j < 2; ++j)
+        if (!isfinite(state->integral[j])) goto fault;
+    for (unsigned i = 0; i < 2; ++i) {
+        float u = 0.0f;
+        for (unsigned j = 0; j < 4; ++j) {
+            u -= (state->active_algorithm == SENTRY_YAW_ALGO_LQI
+                  ? cfg->k_lqi[i][j] : cfg->k_lqr[i][j]) * state->x[j];
+        }
+        if (state->active_algorithm == SENTRY_YAW_ALGO_LQI) {
+            for (unsigned j = 0; j < 2; ++j)
+                u -= cfg->k_lqi[i][4+j] * state->integral[j];
+        }
+        if (!isfinite(u)) goto fault;
+        state->raw[i] = u;
+    }
+    state->fault = 0U;
+    return 1U;
+fault:
+    memset(state->raw, 0, sizeof(state->raw));
+    memset(state->applied, 0, sizeof(state->applied));
+    memset(state->integral, 0, sizeof(state->integral));
+    state->fault = 1U;
+    return 0U;
+}
+
+/* 使用 z[k] 计算 u[k]，再更新 z[k+1]，与离线增广模型严格一致。
+ * 统一积分律：z'=e+2*inv(Ki)*(u_raw-u_applied)。无停车/运动分支。
+ * 未饱和时为标准LQI积分；饱和/软限位时回算，减少积分积累。 */
+static void yaw_lq_integrate(const app_sentry_yaw_lq_config_t *cfg,
+                              app_sentry_yaw_lq_state_t *state)
+{
+    state->saturated = fabsf(state->raw[0] - state->applied[0]) > 0.01f
+                    || fabsf(state->raw[1] - state->applied[1]) > 0.01f;
+    if (state->active_algorithm != SENTRY_YAW_ALGO_LQI) return;
+#if SENTRY_YAW_ESO_MODE == SENTRY_YAW_ESO_COMPENSATE
+    /* Hand over the old integral bias smoothly; never accumulate against ESO. */
+    if (s_yaw_eso.active || fabsf(s_yaw_eso.compensation[0]) > .01f
+        || fabsf(s_yaw_eso.compensation[1]) > .01f) {
+        state->integral[0] *= .999f; // approximately 1 s decay at 1 kHz
+        state->integral[1] *= .999f;
+        return;
+    }
+#endif
+    float correction[2]={0,0};
+    float a=cfg->k_lqi[0][4],b=cfg->k_lqi[0][5],c=cfg->k_lqi[1][4],d=cfg->k_lqi[1][5];
+    float det=a*d-b*c;
+    if(fabsf(det)>1e-6f) {
+        float du0=state->raw[0]-state->applied[0],du1=state->raw[1]-state->applied[1];
+        correction[0]=2.f*(d*du0-b*du1)/det;
+        correction[1]=2.f*(-c*du0+a*du1)/det;
+    } else if(state->saturated) return;
+    for (unsigned i = 0; i < 2; ++i)
+        state->integral[i] = lib_clamp(state->integral[i] + 0.001f * (state->x[i]+correction[i]),
+                                     -cfg->integral_limit[i], cfg->integral_limit[i]);
 }
 
 static void yaw_pid_control(void)
 {
-    float yaw_cur_angle = s_imu_state.yaw_cur_angle;
+#if SENTRY_YAW_ID_ENABLE && SENTRY_YAW_FRICTION_ENABLE
+    if (app_sentry_yaw_experiment_state.phase==YAW_ID_ABORT) {
+        s_motor_state.current[MOTOR_YAW_L]=s_motor_state.current[MOTOR_YAW_S]=0;
+        lib_pid_reset(&s_pid_yaw_large);lib_pid_reset(&s_pid_yaw_small);
+        return;
+    }
+#endif
+    float yaw_cur_angle = s_pose.euler.yaw;
     float small_yaw_cur_angle = SENTRY_GIMBAL_S_YAW_DIR * lib_enc13_relative_rad(
         s_motor_state.feedback[MOTOR_YAW_S].angle, SENTRY_GIMBAL_S_YAW_ZERO);
     float small_yaw_tar_angle = yaw_cur_angle + lib_get_shortest_path(
@@ -717,6 +909,9 @@ static void yaw_pid_control(void)
         (float)s_motor_state.feedback[MOTOR_YAW_L].speed);
     float small_yaw_cur_speed = SENTRY_GIMBAL_S_YAW_DIR * lib_rpm_to_rad_s(
         (float)s_motor_state.feedback[MOTOR_YAW_S].speed);
+#if SENTRY_YAW_ALGORITHM != SENTRY_YAW_ALGO_PID
+    float small_yaw_filtered_speed=lib_lpf_update(&s_yaw_small_rate_lpf,small_yaw_cur_speed,.001f);
+#endif
     float chassis_yaw_speed = 0.0f;
     float large_yaw_ground_speed;
     float small_yaw_ground_speed;
@@ -726,18 +921,19 @@ static void yaw_pid_control(void)
     uint8_t has_chassis_omega;
     uint8_t chassis_omega_is_valid;
     float small_yaw_current;
+    float large_yaw_current;
     float limit_weight = 0.0f;
 
     irq_state = __get_PRIMASK();
     __disable_irq();
-    chassis_yaw_feedback = s_chassis_state.vw_cur_speed;
-    chassis_omega_rx_tick_ms = s_chassis_state.vw_rx_tick_ms;
-    chassis_omega_is_valid = s_chassis_state.vw_is_valid;
+    chassis_yaw_feedback = s_chassis_feedback.vw_cur_speed;
+    chassis_omega_rx_tick_ms = s_chassis_feedback.vw_rx_tick_ms;
+    chassis_omega_is_valid = s_chassis_feedback.vw_is_valid;
     __set_PRIMASK(irq_state);
 
     has_chassis_omega = chassis_omega_is_valid
         && (uint32_t)(bsp_tim_get_tick_ms() - chassis_omega_rx_tick_ms)
-            <= GIMBAL_CHASSIS_OMEGA_TIMEOUT_MS;
+            <= s_chassis_feedback.timeout_ms;
     if (has_chassis_omega) {
         chassis_yaw_speed = chassis_yaw_feedback;
     }
@@ -750,13 +946,67 @@ static void yaw_pid_control(void)
         small_yaw_ground_speed = small_yaw_cur_speed;
     }
 
-    small_yaw_current = lib_pid_pos_calc(
-        &s_pid_yaw_small, small_yaw_tar_angle, yaw_cur_angle,
-        0.0f, 0.0f, small_yaw_ground_speed, 0.001f);
-    s_motor_state.current[MOTOR_YAW_L] = (int16_t)(
-        SENTRY_GIMBAL_L_YAW_DIR * lib_pid_pos_calc(
-            &s_pid_yaw_large, large_yaw_tar_angle, yaw_cur_angle,
-            0.0f, 0.0f, large_yaw_ground_speed, 0.001f));
+    s_yaw_lq.active_algorithm = SENTRY_YAW_ALGO_PID;
+    s_yaw_lq.configured = 0U;
+    s_yaw_lq.fault = 0U;
+#if SENTRY_YAW_ALGORITHM != SENTRY_YAW_ALGO_PID
+    s_yaw_lq.configured = yaw_lq_config_valid(&s_yaw_lq_config);
+    if (s_yaw_lq.configured) {
+        s_yaw_lq.active_algorithm = SENTRY_YAW_ALGORITHM;
+        /* Direct external target: no additional reference dynamics or slew limit.
+         * RC supplies rate; CAN angle commands supply zero rate, never differentiate steps. */
+        s_yaw_lq.x[0] = -lib_get_shortest_path(s_command_state.yaw_tar_angle, s_pose.euler.yaw);
+        s_yaw_lq.x[1] = small_yaw_cur_angle;
+        /* IMU 位于小 yaw，平行竖直轴近似下减去小关节速度得到大 yaw 对地速度。 */
+        s_yaw_lq.x[2] = s_pose.yaw_rate - small_yaw_filtered_speed
+                       - s_command_state.data.yaw_tar_speed;
+        s_yaw_lq.x[3] = small_yaw_filtered_speed;
+        if (!yaw_lq_feedback(&s_yaw_lq_config, &s_yaw_lq)) {
+            s_motor_state.current[MOTOR_YAW_L] = 0;
+            s_motor_state.current[MOTOR_YAW_S] = 0;
+            return;
+        }
+        large_yaw_current = s_yaw_lq.raw[0];
+        small_yaw_current = s_yaw_lq.raw[1];
+    } else
+#endif
+    {
+        small_yaw_current = lib_pid_pos_calc(
+            &s_pid_yaw_small, small_yaw_tar_angle, yaw_cur_angle,
+            0.0f, 0.0f, small_yaw_ground_speed, 0.001f);
+        large_yaw_current = lib_pid_pos_calc(
+                &s_pid_yaw_large, large_yaw_tar_angle, yaw_cur_angle,
+                0.0f, 0.0f, large_yaw_ground_speed, 0.001f);
+        s_yaw_lq.raw[0] = large_yaw_current;
+        s_yaw_lq.raw[1] = small_yaw_current;
+    }
+#if SENTRY_YAW_ID_ENABLE
+    app_sentry_yaw_experiment_state.baseline[0] = large_yaw_current;
+    app_sentry_yaw_experiment_state.baseline[1] = small_yaw_current;
+#if SENTRY_YAW_FRICTION_ENABLE
+    if (app_sentry_yaw_experiment_state.phase==YAW_ID_RUN) {
+        if (app_sentry_yaw_experiment_state.axes==1) {large_yaw_current=0;lib_pid_reset(&s_pid_yaw_large);}
+        else {small_yaw_current=0;lib_pid_reset(&s_pid_yaw_small);}
+    }
+#endif
+    large_yaw_current += app_sentry_yaw_experiment_state.excitation[0];
+    small_yaw_current += app_sentry_yaw_experiment_state.excitation[1];
+    s_yaw_lq.raw[0] = large_yaw_current;
+    s_yaw_lq.raw[1] = small_yaw_current;
+#endif
+
+#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    float physical[4] = {yaw_cur_angle, small_yaw_cur_angle,
+        s_pose.yaw_rate-small_yaw_cur_speed, small_yaw_cur_speed};
+    uint8_t allow_eso = SENTRY_YAW_ESO_MODE == SENTRY_YAW_ESO_COMPENSATE
+        && s_yaw_lq.active_algorithm != SENTRY_YAW_ALGO_PID && !s_yaw_lq.saturated;
+    app_sentry_yaw_eso_update(&s_yaw_eso_config, &s_yaw_eso, physical,
+        bsp_tim_get_tick_us(), allow_eso);
+    large_yaw_current += s_yaw_eso.compensation[0];
+    small_yaw_current += s_yaw_eso.compensation[1];
+    s_yaw_lq.raw[0] = large_yaw_current;
+    s_yaw_lq.raw[1] = small_yaw_current;
+#endif
 
     if (small_yaw_cur_angle > SENTRY_GIMBAL_S_YAW_LIMIT - SENTRY_GIMBAL_S_YAW_SOFT_ZONE) {
         limit_weight = lib_remap_clamp(small_yaw_cur_angle,
@@ -786,31 +1036,51 @@ static void yaw_pid_control(void)
         }
     }
 
+#if SENTRY_YAW_ALGORITHM != SENTRY_YAW_ALGO_PID
+    if (s_yaw_lq.active_algorithm != SENTRY_YAW_ALGO_PID) {
+        large_yaw_current=lib_clamp(large_yaw_current,-(float)SENTRY_YAW_LQ_L_LIMIT,(float)SENTRY_YAW_LQ_L_LIMIT);
+        small_yaw_current=lib_clamp(small_yaw_current,-(float)SENTRY_YAW_LQ_S_LIMIT,(float)SENTRY_YAW_LQ_S_LIMIT);
+    }
+#endif
     small_yaw_current = lib_clamp(small_yaw_current,
         DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX);
+    large_yaw_current = lib_clamp(large_yaw_current,
+        DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX);
+    s_yaw_lq.applied[0] = large_yaw_current;
+    s_yaw_lq.applied[1] = small_yaw_current;
+    yaw_lq_integrate(&s_yaw_lq_config, &s_yaw_lq);
+#if SENTRY_YAW_ID_ENABLE
+    if (s_yaw_lq.saturated) app_sentry_yaw_experiment_state.flags |= YAW_ID_CLIPPED;
+#endif
+    s_motor_state.current[MOTOR_YAW_L] = (int16_t)(
+        SENTRY_GIMBAL_L_YAW_DIR * large_yaw_current);
     s_pid_yaw_small.out = small_yaw_current;
     s_motor_state.current[MOTOR_YAW_S] = (int16_t)(
         SENTRY_GIMBAL_S_YAW_DIR * small_yaw_current);
 }
 static void pitch_control(void)
 {
-    float pitch_cur_angle = s_imu_state.pitch_cur_angle;
-    float pitch_joint_angle = lib_enc13_relative_rad(
-        s_motor_state.feedback[MOTOR_PITCH].angle, SENTRY_GIMBAL_PITCH_ZERO);
-    float platform_pitch = pitch_cur_angle - pitch_joint_angle;
+    float pitch_cur_angle = s_pose.euler.pitch;
+    float pitch_joint_angle = pitch_encoder_angle();
+    float platform_pitch = pitch_cur_angle + pitch_joint_angle;
     float pitch_tar_angle;
     float pitch_current;
 
     s_command_state.pitch_tar_angle = lib_clamp(s_command_state.pitch_tar_angle,
         SENTRY_GIMBAL_PITCH_MIN, SENTRY_GIMBAL_PITCH_MAX);
-    /* 将关节可达范围换到对地角度，避免平台倾斜时目标越过机械边界。 */
+    /* pitch = 平台倾角 - 编码器角；编码器上限对应 pitch 下限。 */
     pitch_tar_angle = lib_clamp(s_command_state.pitch_tar_angle,
-        platform_pitch + SENTRY_GIMBAL_PITCH_JOINT_MIN,
-        platform_pitch + SENTRY_GIMBAL_PITCH_JOINT_MAX);
+        platform_pitch - SENTRY_GIMBAL_PITCH_JOINT_MAX,
+        platform_pitch - SENTRY_GIMBAL_PITCH_JOINT_MIN);
 
-    pitch_current = lib_pid_pos_calc(
+    /* 位置环输出反向映射到电机电流；重力前馈保持原电机补偿方向。 */
+    pitch_current = -lib_pid_pos_calc(
         &s_pid_pitch, pitch_tar_angle, pitch_cur_angle,
-        cosf(pitch_cur_angle), 0.0f, s_motor_state.pitch_cur_speed, 0.001f);
+        -cosf(pitch_cur_angle), 0.0f, s_motor_state.pitch_cur_speed, 0.001f);
+
+    pitch_current = lib_clamp(
+        pitch_current + s_pitch_ff.current,
+        DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX);
 
     /* 机械软限位只看关节角；仅削减继续向外的电流，保留向内恢复能力。 */
     if (pitch_current > 0.0f
@@ -902,7 +1172,18 @@ static void gimbal_can2_tx(void)
     frame[3] = LIB_LO_BYTE(s_motor_state.current[MOTOR_YAW_S]);
     frame[4] = LIB_HI_BYTE(s_motor_state.current[MOTOR_PITCH]);
     frame[5] = LIB_LO_BYTE(s_motor_state.current[MOTOR_PITCH]);
-    (void)bsp_can_tx(&hcan2, SENTRY_CAN_GIMBAL_TX_YAW, frame);
+    uint8_t rejected = bsp_can_tx(&hcan2, SENTRY_CAN_GIMBAL_TX_YAW, frame);
+#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    app_sentry_yaw_eso_commit(&s_yaw_eso,
+        SENTRY_GIMBAL_L_YAW_DIR*s_motor_state.current[MOTOR_YAW_L],
+        SENTRY_GIMBAL_S_YAW_DIR*s_motor_state.current[MOTOR_YAW_S], !rejected);
+#endif
+#if SENTRY_YAW_ID_ENABLE
+    if (rejected) app_sentry_yaw_id_abort(&app_sentry_yaw_experiment_state, YAW_ID_CAN_REJECT);
+    app_sentry_yaw_experiment_send(&s_yaw_experiment_context,rejected);
+#else
+    (void)rejected;
+#endif
 }
 
 static void launcher_can2_tx(void)
@@ -922,12 +1203,12 @@ static void launcher_can2_tx(void)
 
 static void gimbal_can1_tx(void)
 {
-    const float yaw = s_imu_state.yaw_cur_angle;
-    const float pitch = s_imu_state.pitch_cur_angle;
-    const float roll = s_imu_state.roll_cur_angle;
-    drv_imu_quat_t control_quat;
+    const float yaw = s_pose.euler.yaw;
+    const float pitch = s_pose.euler.pitch;
+    const float roll = s_pose.euler.roll;
+    drv_imu_quat_t *control_quat = &s_pose.quat;
 
-    if (!s_imu_state.instance || !isfinite(yaw) || !isfinite(pitch) || !isfinite(roll)) {
+    if (!s_sampling.instance || !isfinite(yaw) || !isfinite(pitch) || !isfinite(roll)) {
         return;
     }
 
@@ -937,15 +1218,14 @@ static void gimbal_can1_tx(void)
     const float cy = cosf(yaw * 0.5f), sy = sinf(yaw * 0.5f);
     const float cp = cosf(pitch * 0.5f), sp = sinf(pitch * 0.5f);
     const float cr = cosf(roll * 0.5f), sr = sinf(roll * 0.5f);
-    control_quat.q0 = cy * cp * cr + sy * sp * sr;
-    control_quat.q1 = cy * cp * sr - sy * sp * cr;
-    control_quat.q2 = cy * sp * cr + sy * cp * sr;
-    control_quat.q3 = sy * cp * cr - cy * sp * sr;
-    s_imu_state.tx_quat = control_quat;
+    control_quat->q0 = cy * cp * cr + sy * sp * sr;
+    control_quat->q1 = cy * cp * sr - sy * sp * cr;
+    control_quat->q2 = cy * sp * cr + sy * cp * sr;
+    control_quat->q3 = sy * cp * cr - cy * sp * sr;
 
     /* 0x122：发送 yaw/pitch 角速度，单位 rad/s。 */
     app_gimbal_comm_gyro_tx(
-        s_imu_state.yaw_gyro,
+        s_pose.yaw_rate,
         s_motor_state.pitch_cur_speed);
 
     /* 0x124：发送 yaw/pitch 当前角度，单位 rad。 */
@@ -954,8 +1234,8 @@ static void gimbal_can1_tx(void)
         pitch);
 
     app_gimbal_comm_quat_tx(
-        (int16_t)(control_quat.q0 * 30000.0f), (int16_t)(control_quat.q1 * 30000.0f),
-        (int16_t)(control_quat.q2 * 30000.0f), (int16_t)(control_quat.q3 * 30000.0f));
+        (int16_t)(control_quat->q0 * 30000.0f), (int16_t)(control_quat->q1 * 30000.0f),
+        (int16_t)(control_quat->q2 * 30000.0f), (int16_t)(control_quat->q3 * 30000.0f));
 
     /* 0x139 与 0x124、PID 使用完全相同的 yaw/pitch，仅单位改为度。 */
     app_gimbal_comm_fused_yaw_pitch_tx(
@@ -965,19 +1245,44 @@ static void gimbal_can1_tx(void)
 
 static void gimbal_vofa_send(void)
 {
-    /* 9 通道：I0/I1 为拨弹轮目标/实际速度，I2/I3 为拨弹轮积分项/反馈电流。
-     * I4/I5 为右摩擦轮目标/实际速度，I6/I7 为左摩擦轮目标/实际速度。
-     * I8 为拨弹电机单圈编码器原始值（0~8191）。
-     * 速度单位 rad/s；I2 为 Ki * 积分状态，I3 为电调回传的电流反馈，电流均为协议原始值。 */
+#if !SENTRY_YAW_ID_ENABLE && !SENTRY_UART1_TX_TEST_ENABLE
+#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    float data[DRV_VOFA_CHANNEL_COUNT] = {
+        s_yaw_eso.estimate[4], s_yaw_eso.estimate[5],
+        s_yaw_eso.compensation[0], s_yaw_eso.compensation[1],
+        s_yaw_eso.innovation[0], s_yaw_eso.innovation[1],
+        (float)s_yaw_eso.active, (float)s_yaw_eso.fault, (float)s_yaw_eso.configured};
+#elif SENTRY_YAW_ALGORITHM != SENTRY_YAW_ALGO_PID
+    /* 50Hz, nine JustFloat channels; keep MCU time and an explicit schema tag.
+     * Only read telemetry, never accept serial gain writes in this mode. */
+    static uint8_t yaw_log_divider;
+    if (++yaw_log_divider<4) return;
+    yaw_log_divider=0;
+    float small_angle=SENTRY_GIMBAL_S_YAW_DIR*lib_enc13_relative_rad(
+        s_motor_state.feedback[MOTOR_YAW_S].angle,SENTRY_GIMBAL_S_YAW_ZERO);
+    float small_rate=s_yaw_small_rate_lpf.out;
+    unsigned status=0x5000U | s_yaw_lq.active_algorithm
+        | ((unsigned)s_yaw_lq.configured<<8) | ((unsigned)s_yaw_lq.fault<<9)
+        | ((unsigned)s_yaw_lq.saturated<<10);
+    float data[DRV_VOFA_CHANNEL_COUNT]={bsp_tim_get_tick_ms()*.001f,
+        s_command_state.yaw_tar_angle,s_pose.euler.yaw,small_angle,s_pose.yaw_rate,small_rate,
+        SENTRY_GIMBAL_L_YAW_DIR*s_motor_state.current[MOTOR_YAW_L],
+        SENTRY_GIMBAL_S_YAW_DIR*s_motor_state.current[MOTOR_YAW_S],(float)status};
+#else
+    /* 按调试需求选择 data[] 的数据，未使用通道保持为 0。
+     * 当前 I0~I2 为 pitch 目标角、实际角、角速度；I3~I5 为前馈、命令、反馈电流；
+     * I6~I8 为前馈慢基线、滤波加速度、yaw 角速度。 */
     float data[DRV_VOFA_CHANNEL_COUNT] = {0};
-    data[0] = SENTRY_DISC_TAR_SPEED;
-    data[1] = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_DISC].speed);
-    data[2] = s_pid_disc.ki * s_pid_disc.integral;
-    data[3] = (float)s_motor_state.feedback[MOTOR_DISC].current;
-    data[4] = -SENTRY_FRICTION_TAR_SPEED;
-    data[5] = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_R].speed);
-    data[6] = SENTRY_FRICTION_TAR_SPEED;
-    data[7] = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_L].speed);
-    data[8] = (float)s_motor_state.feedback[MOTOR_DISC].angle;
+    data[0] = lib_rad_to_deg(s_command_state.pitch_tar_angle);
+    data[1] = lib_rad_to_deg(s_pose.euler.pitch);
+    data[2] = s_motor_state.pitch_cur_speed;
+    data[3] = s_pitch_ff.current;
+    data[4] = (float)s_motor_state.current[MOTOR_PITCH];
+    data[5] = (float)s_motor_state.feedback[MOTOR_PITCH].current;
+    data[6] = s_pitch_ff.bias_lpf.out;
+    data[7] = s_pitch_ff.dynamic_lpf.out;
+    data[8] = s_pose.yaw_rate;
+#endif
     (void)drv_vofa_port_send(data);
+#endif
 }

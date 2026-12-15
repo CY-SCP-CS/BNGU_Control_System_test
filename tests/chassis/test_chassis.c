@@ -1,130 +1,156 @@
+/* 执行真实底盘源文件和真实 PID/数学/滤波库，CAN 与中断操作由主机桩替代。 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
 #include "../../Self_core/App/sentry/chassis/app_sentry_chassis.c"
-#include "app_sentry_velocity_ramp.h"
-#include "../../Self_core/App/common/communication/app_gimbal_comm.c"
-static float test_yaw;
-static float gimbal_coord_trans(void) { return test_yaw; }
-#include "build/gimbal_transform_under_test.h"
+
 static unsigned assertions;
 static app_chassis_comm_rx_t test_rx;
-static drv_dbus_data_t test_dbus;
-static int dbus_present;
-#define NEAR(a,e,t) do { float aa=(a),ee=(e); ++assertions; if(!isfinite(aa)||fabsf(aa-ee)>(t)){fprintf(stderr,"line %d: %s=%g expected %g\n",__LINE__,#a,(double)aa,(double)ee);exit(1);} }while(0)
-const drv_dbus_data_t *drv_dbus_port_get_data(void){return dbus_present?&test_dbus:NULL;}
-uint8_t app_chassis_comm_read_rx(app_chassis_comm_rx_t *rx){*rx=test_rx;return 1;}
-uint8_t app_chassis_comm_power_tx(int16_t p){(void)p;return 0;}
-uint8_t app_chassis_comm_omega_tx(float w){(void)w;return 0;}
-static void test_ramp(void){
- app_sentry_velocity_ramp_t r={0}; float a=SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
- for(int n=0;n<1000;++n){app_sentry_velocity_ramp_update(&r,a,0,.001f);
+
+uint32_t bsp_tim_get_tick_ms(void) { return 0U; }
+#define NEAR(actual, expected, tolerance) do { \
+    float a_ = (actual), e_ = (expected); ++assertions; \
+    if (!isfinite(a_) || fabsf(a_ - e_) > (tolerance)) { \
+        fprintf(stderr, "line %d: %s = %.9g; expected %.9g\n", \
+                __LINE__, #actual, (double)a_, (double)e_); exit(1); \
+    } \
+} while (0)
+
+uint8_t app_chassis_comm_read_rx(app_chassis_comm_rx_t *rx)
+{ *rx = test_rx; return 1U; }
+uint8_t app_chassis_comm_power_tx(int16_t power) { (void)power; return 0U; }
+uint8_t app_chassis_comm_omega_tx(float omega) { (void)omega; return 0U; }
+
+static void reset_state(void)
+{
+    memset(&s_motor_state, 0, sizeof(s_motor_state));
+    memset(&s_motion_state, 0, sizeof(s_motion_state));
+    memset(&s_chassis_state, 0, sizeof(s_chassis_state));
+    memset(&test_rx, 0, sizeof(test_rx));
+    test_rx.speed_is_valid = 1U;
+    app_sentry_chassis_init();
+}
+
+static void test_speed_ramp(void)
+{
+    reset_state();
 #if SENTRY_CHASSIS_RAMP_ENABLE
- NEAR(r.x,a*(n+1)*.001f,.03f);
+    s_motion_state.cmd_speed.vx_speed = SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
+    for (int n = 0; n < 1000; ++n) {
+        chassis_ramp_update(0.001f);
+        NEAR(s_motion_state.tar_speed.vx_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * 0.001f * (float)(n + 1), 0.03f);
+    }
+    /* 到达目标不继续累加；普通回中制动平滑，换向经过零。 */
+    chassis_ramp_update(0.001f);
+    NEAR(s_motion_state.tar_speed.vx_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, 0.01f);
+    s_motion_state.cmd_speed.vx_speed = 0.0f;
+    for (int n = 0; n < 1000; ++n) chassis_ramp_update(0.001f);
+    NEAR(s_motion_state.tar_speed.vx_speed, 0.0f, 0.01f);
+    s_motion_state.tar_speed.vx_speed = SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
+    s_motion_state.cmd_speed.vx_speed = -SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
+    int brake_steps = (int)lroundf(1000.0f * SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2
+                                   / SENTRY_CHASSIS_LINEAR_DECEL_MM_S2);
+    for (int n = 0; n < brake_steps; ++n) chassis_ramp_update(0.001f);
+    NEAR(s_motion_state.tar_speed.vx_speed, 0.0f, 0.01f);
+    for (int n = 0; n < 1000; ++n) chassis_ramp_update(0.001f);
+    NEAR(s_motion_state.tar_speed.vx_speed, -SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, 0.01f);
+
+    reset_state();
+    s_motion_state.cmd_speed.vx_speed = SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
+    s_motion_state.cmd_speed.vy_speed = SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
+    s_motion_state.cmd_speed.vw_speed = 1.5f;
+    for (int n = 0; n < 1000; ++n) chassis_ramp_update(0.001f);
+    NEAR(s_motion_state.tar_speed.vx_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, 0.1f);
+    NEAR(s_motion_state.tar_speed.vy_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, 0.1f);
+    NEAR(s_motion_state.tar_speed.vw_speed, 1.5f, 0.0001f);
+
+    /* 任意连续变向：每步平移向量长度和角速度增量均满足独立上限。 */
+    reset_state();
+    for (int n = 0; n < 5000; ++n) {
+        app_sentry_chassis_speed_t previous = s_motion_state.tar_speed;
+        s_motion_state.cmd_speed.vx_speed = 3000.0f * sinf(n * 0.17f);
+        s_motion_state.cmd_speed.vy_speed = 3000.0f * cosf(n * 0.11f);
+        s_motion_state.cmd_speed.vw_speed = 10.0f * sinf(n * 0.13f);
+        chassis_ramp_update(0.001f);
+        float dx = s_motion_state.tar_speed.vx_speed - previous.vx_speed;
+        float dy = s_motion_state.tar_speed.vy_speed - previous.vy_speed;
+        float step = sqrtf(dx * dx + dy * dy);
+        if (!s_motion_state.planar_ramp.spin_bypass) NEAR(fminf(step, fmaxf(SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2,
+                              SENTRY_CHASSIS_LINEAR_DECEL_MM_S2) * 0.001f), step, 0.001f);
+        float dw = fabsf(s_motion_state.tar_speed.vw_speed - previous.vw_speed);
+        NEAR(fminf(dw, fmaxf(SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2,
+                            SENTRY_CHASSIS_ANGULAR_DECEL_RAD_S2) * 0.001f), dw, 0.00001f);
+    }
 #else
- NEAR(r.x,a,.03f);
+    s_motion_state.cmd_speed = (app_sentry_chassis_speed_t){ SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, -500.0f, 1.5f };
+    chassis_ramp_update(0.001f);
+    NEAR(s_motion_state.tar_speed.vx_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, 0.0f);
+    NEAR(s_motion_state.tar_speed.vy_speed, -500.0f, 0.0f);
+    NEAR(s_motion_state.tar_speed.vw_speed, 1.5f, 0.0f);
 #endif
- }
- for(int n=0;n<1000;++n)app_sentry_velocity_ramp_update(&r,0,0,.001f); NEAR(r.x,0,.03f);
- r.x=a; for(int n=0;n<1000;++n)app_sentry_velocity_ramp_update(&r,-a,0,.001f);
+}
+
+static void test_ramp_control_integration(void)
+{
+    reset_state();
+    test_rx.speed.vx = 1000;
+    app_sentry_chassis_ctrl();
+    NEAR(s_motion_state.cmd_speed.vx_speed, 1000.0f, 0.0f);
 #if SENTRY_CHASSIS_RAMP_ENABLE
- NEAR(r.x,0,.03f);
-#endif
- for(int n=0;n<1000;++n)app_sentry_velocity_ramp_update(&r,-a,0,.001f); NEAR(r.x,-a,.03f);
- r=(app_sentry_velocity_ramp_t){0};for(int n=0;n<1000;++n)app_sentry_velocity_ramp_update(&r,a,a,.001f);
-#if SENTRY_CHASSIS_RAMP_ENABLE
- NEAR(r.x,a*.70710678f,.1f);NEAR(r.y,a*.70710678f,.1f);
+    NEAR(s_motion_state.tar_speed.vx_speed, fminf(1000.0f, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * 0.001f), 0.0001f);
 #else
- NEAR(r.x,a,.03f);NEAR(r.y,a,.03f);
+    NEAR(s_motion_state.tar_speed.vx_speed, 1000.0f, 0.0f);
 #endif
-}
-static void test_spin(void){
- for(int mode=0;mode<3;++mode){app_sentry_velocity_ramp_t r={1000,400,0,0};float yaw=0;
- memset(&app_sentry_chassis_debug,0,sizeof(app_sentry_chassis_debug));
- for(int n=0;n<5000;++n){float w=mode==0?8:(mode==1?-8:6+4*sinf(n*.001f));yaw+=w*.001f;test_yaw=yaw;
- float x,y,bx0,by0,bx1,by1;app_sentry_gimbal_velocity_to_chassis(r.x,r.y,&x,&y);
- app_sentry_gimbal_velocity_to_chassis(1,0,&bx0,&by0);app_sentry_gimbal_velocity_to_chassis(0,1,&bx1,&by1);
- s_motion_state.cmd_speed=(app_sentry_chassis_speed_t){x,y,w};s_motion_state.cur_speed.vw_speed=-3*w;chassis_ramp_update(.001f);
- float ox=s_motion_state.tar_speed.vx_speed,oy=s_motion_state.tar_speed.vy_speed;
- NEAR(ox,x,.0001f);NEAR(oy,y,.0001f);NEAR(ox*bx0+oy*by0,r.x,.01f);NEAR(ox*bx1+oy*by1,r.y,.01f);
- if(n>=1000){NEAR(r.x,1000,.03f);NEAR(r.y,400,.03f);}
- }}
-}
-static void test_can(void){
- dbus_present=0;app_gimbal_comm_init();test_yaw=0;app_gimbal_radar_cmd_t cmd={0};cmd.vx=1000;
- on_radar_cmd(APP_GIMBAL_CAN_ID_RADAR_SPEED,(uint8_t*)&cmd,8);
- for(int n=0;n<200;++n)app_gimbal_comm_process();NEAR(s_can_chassis_ramp.x,1000,.03f);
- test_yaw=LIB_PI*.5f;app_gimbal_comm_process();int16_t x,y;memcpy(&x,test_last_can_frame,2);memcpy(&y,test_last_can_frame+2,2);
- float ex,ey;app_sentry_gimbal_velocity_to_chassis(1000,0,&ex,&ey);NEAR(x,ex,1);NEAR(y,ey,1);
- dbus_present=1;test_dbus.rc.s2=DRV_DBUS_SWITCH_UP;app_gimbal_comm_process();NEAR(s_can_chassis_ramp.x,0,0);NEAR(s_has_radar_command,0,0);dbus_present=0;
-}
-static void test_stop(void){
- memset(&app_sentry_chassis_debug,0,sizeof(app_sentry_chassis_debug));memset(&test_rx,0,sizeof(test_rx));pid_init_all();
- test_rx.speed.vx=1000;test_rx.speed.vz=3000;app_sentry_chassis_ctrl();NEAR(s_motion_state.tar_speed.vx_speed,1000,0);
+    /* 急停必须立刻清输出、清规划历史；解除后从零重新起步。 */
+    test_rx.speed.vx = SENTRY_CHASSIS_ESTOP;
+    app_sentry_chassis_ctrl();
+    NEAR(s_motion_state.cmd_speed.vx_speed, 0.0f, 0.0f);
+    NEAR(s_motion_state.tar_speed.vx_speed, 0.0f, 0.0f);
+    NEAR(s_motion_state.tar_speed.vy_speed, 0.0f, 0.0f);
+    NEAR(s_motion_state.tar_speed.vw_speed, 0.0f, 0.0f);
+    for (int i = 0; i < 4; ++i) NEAR(s_motor_state.current[i], 0.0f, 0.0f);
+    test_rx.speed.vx = 1000;
+    app_sentry_chassis_ctrl();
 #if SENTRY_CHASSIS_RAMP_ENABLE
- NEAR(s_motion_state.tar_speed.vw_speed,SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2*.001f,.0001f);
-#else
- NEAR(s_motion_state.tar_speed.vw_speed,3,.0001f);
+    NEAR(s_motion_state.tar_speed.vx_speed, fminf(1000.0f, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * 0.001f), 0.0001f);
 #endif
- test_rx.speed.vx=SENTRY_CHASSIS_ESTOP;app_sentry_chassis_ctrl();NEAR(s_motion_state.tar_speed.vx_speed,0,0);NEAR(s_motion_state.tar_speed.vw_speed,0,0);
- for(int i=0;i<4;++i)NEAR(s_motor_state.current[i],0,0);
+    app_sentry_chassis_init();
+    NEAR(s_motion_state.tar_speed.vx_speed, 0.0f, 0.0f);
 }
-static void test_spin_bypass(void){
- app_sentry_velocity_ramp_t r={0};
- app_sentry_velocity_ramp_update_for_motion(&r,1000,0,0,.001f);
+
+static void test_release_with_lagging_feedback(void)
+{
 #if SENTRY_CHASSIS_RAMP_ENABLE
- NEAR(r.x,SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2*.001f,.001f);
-#else
- NEAR(r.x,1000,0);
+    for (int measured_speed = 0; measured_speed <= 500; measured_speed += 500) {
+        reset_state();
+        s_motion_state.tar_speed.vx_speed = 3000.0f;
+        int rpm = (int)lroundf((float)measured_speed * 60.0f * DRV_MOTOR_M3508_REDUCTION
+                              / (2.0f * LIB_PI * SENTRY_WHEEL_RADIUS));
+        s_motor_state.rx[M_DRIVE_L].speed = -rpm;
+        s_motor_state.rx[M_DRIVE_R].speed = rpm;
+        s_motor_state.rx[M_STEER_L].angle = (SENTRY_SWERVE_0_OFFSET + 8192 - 1024) % 8192;
+        s_motor_state.rx[M_STEER_R].angle = (SENTRY_SWERVE_1_OFFSET + 1024) % 8192;
+        /* 遥控回中，而规划速度高于实测速度；首周期不应继续加速。 */
+        app_sentry_chassis_ctrl();
+        if (measured_speed == 0) {
+            NEAR(s_motion_state.tar_speed.vx_speed, 0.0f, 0.001f);
+            NEAR(s_motor_state.current[M_DRIVE_L], 0, 0);
+            NEAR(s_motor_state.current[M_DRIVE_R], 0, 0);
+        } else {
+            NEAR(s_motion_state.tar_speed.vx_speed < s_motion_state.cur_speed.vx_speed, 1, 0);
+            NEAR(s_motor_state.current[M_DRIVE_L] > 0, 1, 0);
+            NEAR(s_motor_state.current[M_DRIVE_R] < 0, 1, 0);
+        }
+    }
 #endif
- app_sentry_velocity_ramp_update_for_motion(&r,1000,400,6,.001f);
- NEAR(r.x,1000,0);NEAR(r.y,400,0);
-#if SENTRY_CHASSIS_RAMP_ENABLE && SENTRY_CHASSIS_SPIN_BYPASS_ENABLE
- NEAR(r.spin_bypass,1,0);
- for(int n=0;n<1000;++n)app_sentry_velocity_ramp_update_for_motion(&r,1000,400,6,.001f);
- /* 松开旋转后，旋转指令仍在减速，平移继续旁路。 */
- app_sentry_velocity_ramp_update_for_motion(&r,2000,0,0,.001f);
- NEAR(r.spin_bypass,1,0);NEAR(r.x,2000,0);
- for(int n=0;n<1000;++n)app_sentry_velocity_ramp_update_for_motion(&r,2000,0,0,.001f);
- NEAR(r.spin_bypass,0,0);NEAR(r.x,2000,0);
- app_sentry_velocity_ramp_update_for_motion(&r,0,0,0,.001f);
- NEAR(r.x,2000-SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2*.001f,.001f);
- /* 滞回区保持上一模式，低于退出阈值再接回斜坡。 */
- r=(app_sentry_velocity_ramp_t){0};
- app_sentry_velocity_ramp_update_for_motion(&r,1000,0,.6f,.001f);
- app_sentry_velocity_ramp_update_for_motion(&r,1000,0,.4f,.001f);NEAR(r.spin_bypass,1,0);
- app_sentry_velocity_ramp_update_for_motion(&r,0,0,.2f,.001f);NEAR(r.spin_bypass,0,0);
- NEAR(r.x,1000-SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2*.001f,.001f);
-#endif
- /* CAN 上位机路径也须用相同的模式选择。 */
- dbus_present=0;app_gimbal_comm_init();test_yaw=0;
- app_gimbal_radar_cmd_t cmd={0};cmd.vx=2000;cmd.vz=-3000;
- on_radar_cmd(APP_GIMBAL_CAN_ID_RADAR_SPEED,(uint8_t*)&cmd,8);app_gimbal_comm_process();
- NEAR(s_can_chassis_ramp.x,2000,0);
 }
-static void test_chassis_only_control(void){
- memset(&app_sentry_chassis_debug,0,sizeof(app_sentry_chassis_debug));
- memset(&test_rx,0,sizeof(test_rx));pid_init_all();test_rx.speed.vx=1000;
- app_sentry_chassis_ctrl();
-#if SENTRY_CHASSIS_RAMP_ENABLE
- NEAR(s_motion_state.tar_speed.vx_speed,SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2*.001f,.001f);
-#else
- NEAR(s_motion_state.tar_speed.vx_speed,1000,0);
-#endif
- test_rx.speed.vz=6000;
- for(int n=0;n<1000;++n)app_sentry_chassis_ctrl();
- test_rx.speed.vx=2000;app_sentry_chassis_ctrl();NEAR(s_motion_state.tar_speed.vx_speed,2000,0);
-#if SENTRY_CHASSIS_RAMP_ENABLE
- NEAR(s_motion_state.planar_ramp.spin_bypass,1,0);
- test_rx.speed.vz=0;test_rx.speed.vx=500;app_sentry_chassis_ctrl();
- NEAR(s_motion_state.planar_ramp.spin_bypass,1,0);NEAR(s_motion_state.tar_speed.vx_speed,500,0);
- for(int n=0;n<1000;++n)app_sentry_chassis_ctrl();
- NEAR(s_motion_state.planar_ramp.spin_bypass,0,0);
- test_rx.speed.vx=0;app_sentry_chassis_ctrl();
- NEAR(s_motion_state.tar_speed.vx_speed,500-SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2*.001f,.001f);
-#endif
- test_rx.speed.vx=SENTRY_CHASSIS_ESTOP;app_sentry_chassis_ctrl();
- NEAR(s_motion_state.planar_ramp.x,0,0);NEAR(s_motion_state.planar_ramp.spin_bypass,0,0);
+
+int main(void)
+{
+    test_speed_ramp();
+    test_ramp_control_integration();
+    test_release_with_lagging_feedback();
+    printf("PASS: %u assertions (ramp=%d)\n", assertions, SENTRY_CHASSIS_RAMP_ENABLE);
+    return 0;
 }
-int main(void){test_ramp();test_spin();test_can();test_stop();test_spin_bypass();test_chassis_only_control();printf("PASS: %u assertions (ramp=%d)\n",assertions,SENTRY_CHASSIS_RAMP_ENABLE);return 0;}

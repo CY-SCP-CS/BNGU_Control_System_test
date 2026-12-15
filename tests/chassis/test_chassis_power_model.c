@@ -1,5 +1,5 @@
 #define main chassis_regression_main
-#include "test_chassis.c"
+#include "test_chassis_pr15.c"
 #undef main
 
 static void model_unit_tests(void)
@@ -36,7 +36,7 @@ static void model_integration_tests(void)
 {
     uint8_t motor[8]={0,0,0,60,0x20,0,25,0};
     uint8_t meter[8]={0x60,0x09,0xc8,0,0xff,0xff,0xff,0xff}; /* 24 V, 2 A */
-    memset(&app_sentry_chassis_debug,0,sizeof(app_sentry_chassis_debug));
+    memset(&s_motor_state,0,sizeof(s_motor_state));memset(&s_motion_state,0,sizeof(s_motion_state));
     s_power_state.model_config=(app_sentry_power_model_config_t)APP_SENTRY_POWER_MODEL_DEFAULT_CONFIG;
     app_sentry_chassis_init();
     for(unsigned i=0;i<4;++i) on_motor_feedback(i<2?0x201U+i:0x205U+i-2,motor,8);

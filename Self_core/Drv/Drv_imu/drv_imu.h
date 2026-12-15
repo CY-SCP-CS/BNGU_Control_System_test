@@ -2,7 +2,7 @@
  * @file    drv_imu.h
  * @brief   BMI088 六轴 IMU 驱动 (纯逻辑层)
  * @note    通过函数指针解耦 SPI 访问, 不依赖 BSP / HAL
- *          支持三种欧拉角模式, 可选择万向锁锁定的轴
+ *          六轴姿态核心可叠加磁航向校正，支持固定安装旋转与三种欧拉角模式。
  */
 #ifndef DRV_IMU_H
 #define DRV_IMU_H
@@ -119,6 +119,47 @@ typedef struct {
     float bias_p0, bias_v, bias_motion_w, bias_vertical_w, bias_rest_w;
 } drv_imu_vqf_state_t;
 
+/** 磁力计标定与航向校正参数；标定先在磁力计原始坐标系执行。 */
+typedef struct {
+    drv_imu_real_t offset_uT; // 硬铁偏置，uT。
+    float correction[3][3]; // 软铁校正矩阵，无量纲。
+    drv_imu_quat_t sensor_to_imu; // 磁力计系到 BMI088 原始系的固定旋转。
+    float tau_s; // 航向互补校正时间常数，s。
+    float max_rate_deg_s; // 磁校正引入的最大航向变化率，deg/s。
+    float min_field_uT, max_field_uT; // 可接受的磁场模长范围，uT。
+    float norm_tolerance; // 相对首次接受磁场模长的偏差上限。
+    float dip_tolerance_deg; // 相对首次接受磁场倾角的偏差上限，deg。
+    float declination_deg; // 期望水平磁场方位角，逆时针为正，deg；仅磁北模式使用。
+    uint32_t timeout_ms; // 磁样本有效期，ms。
+    uint8_t enabled; // 0=禁用磁校正，1=启用。
+    uint8_t calibrated; // 安装轴向及硬/软铁参数经实测确认后置 1。
+    uint8_t magnetic_north; // 0=保持首次接受样本时的六轴航向，1=对齐磁北参考。
+} drv_imu_mag_config_t;
+
+typedef enum {
+    DRV_IMU_MAG_DISABLED = 0,
+    DRV_IMU_MAG_UNCALIBRATED,
+    DRV_IMU_MAG_NOT_READY,
+    DRV_IMU_MAG_STALE,
+    DRV_IMU_MAG_INVALID,
+    DRV_IMU_MAG_DISTURBED,
+    DRV_IMU_MAG_USED
+} drv_imu_mag_status_t;
+
+/** 磁航向校正状态；六轴滤波器内部四元数保持独立。 */
+typedef struct {
+    drv_imu_real_t raw_field; // 最近新鲜的磁力计原始系磁场，uT，供离线标定采集。
+    uint32_t raw_tick_ms; // raw_field 的采样时间，ms；相同时间戳不得重复记录。
+    drv_imu_real_t field; // 标定并转到 BMI088 系后的磁场，uT。
+    float delta; // 施加在世界竖直轴上的航向校正量，rad。
+    float reference_heading; // 输出世界系期望的水平磁场方向，rad。
+    float reference_norm, reference_dip; // 首次有效磁场的模长与倾角，uT、rad。
+    uint32_t sample_tick_ms; // 最近处理过的磁样本时间，ms。
+    uint32_t accepted_count, rejected_count;
+    uint8_t has_sample, has_reference;
+    drv_imu_mag_status_t status;
+} drv_imu_mag_state_t;
+
 // ─── 总线函数指针类型 ─────────────────────────────
 
 typedef void (*drv_imu_spi_xfer_t)(void *ctx, const uint8_t *tx,
@@ -159,6 +200,8 @@ typedef struct {
 
     drv_imu_quat_t  quat;           /* 滤波器姿态：传感器系 -> 世界系，不含安装补偿 */
     drv_imu_quat_t  mounting_quat;  /* 固定安装旋转：传感器系 -> 等效水平机体系 */
+    drv_imu_mag_config_t mag_config;
+    drv_imu_mag_state_t mag;
     drv_imu_euler_t euler;          /* 安装补偿后的机体系姿态，单位度 */
     drv_imu_euler_t euler_offset;   /* 零位偏置, 由 calibrate_pose 记录 */
 
@@ -201,13 +244,29 @@ void drv_imu_set_euler_mode(drv_imu_t *imu, drv_imu_euler_mode_t mode);
  *  只改变输出坐标，不重置三种滤波器；应在 AHRS 所在上下文或暂停更新时配置。
  */
 uint8_t drv_imu_set_mounting(drv_imu_t *imu, float roll_deg, float pitch_deg, float yaw_deg);
-/** 获取安装补偿后的机体系 -> 世界系四元数：q_body = quat * conjugate(q_mount)。 */
+/** 默认磁参数：单位软铁矩阵、零偏置、同轴、9 s 时间常数；尚未标定。 */
+void drv_imu_mag_default_config(drv_imu_mag_config_t *config);
+/** 校验并设置磁参数，清除旧磁参考及校正量；运行前调用，成功返回 1。
+ *  calibrated=1 必须由实测标定确认，不能用于跳过未知安装方向及磁畸变。
+ */
+uint8_t drv_imu_mag_configure(drv_imu_t *imu, const drv_imu_mag_config_t *config);
+/** 六轴更新后调用，输入未经标定的磁力计原始系磁场(uT)与采样/当前时间(ms)。
+ *  每个时间戳仅处理一次；空输入、超时、异常或磁干扰时保持已有校正量。
+ *  返回 1 表示接受了新样本；0 表示重复样本、未标定、未就绪或拒绝。
+ */
+uint8_t drv_imu_mag_update(drv_imu_t *imu, const drv_imu_real_t *field_uT,
+                           uint32_t sample_ms, uint32_t now_ms);
+/** 返回磁校正后的传感器系姿态；无磁校正时等于 quat，quat 始终保留六轴解算结果。 */
+void drv_imu_get_attitude_quat(const drv_imu_t *imu, drv_imu_quat_t *out);
+/** 获取安装补偿后的姿态：q_body = q_mag_delta * quat * conjugate(q_mount)。 */
 void drv_imu_get_body_quat(const drv_imu_t *imu, drv_imu_quat_t *out);
 /** 获取机体系角速度(rad/s)：扣除 gyro_offset，再应用当前算法的在线零偏补偿。
  *  EKF/VQF 减去 filter.bias；Mahony 加上 integral_fb，最后旋转到安装补偿后的机体系。
  *  不改写原始 gyro、零偏估计或滤波状态。
  */
 void drv_imu_get_body_gyro(const drv_imu_t *imu, drv_imu_real_t *out);
+/** 获取安装补偿后的机体系加速度(g)，含重力；不改变原始采样或滤波状态。 */
+void drv_imu_get_body_acc(const drv_imu_t *imu, drv_imu_real_t *out);
 
 /** 切换算法并重置其内部状态，保留当前姿态及静态零偏；成功返回 1。
  *  同一种算法重复设置不会重置。需在 AHRS 更新所在上下文或停用更新时调用。
