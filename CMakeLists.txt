@@ -51,7 +51,17 @@ add_executable(${CMAKE_PROJECT_NAME}
         Self_core/Drv/Drv_game_controller/drv_game_controller.c
         Self_core/Drv/Drv_game_controller/drv_game_controller_port.c
         Self_core/App/Armored/chassis/app_Armored_super_cap.c
-        Self_core/App/Armored/chassis/app_Armored_super_cap.h)
+        Self_core/App/Armored/chassis/app_Armored_super_cap.h
+        Self_core/Drv/Drv_referee/drv_video_link.c
+        Self_core/Drv/Drv_referee/drv_video_link.h
+        Self_core/Drv/Drv_referee/drv_video_link_port.c
+        Self_core/App/Armored/gimbal/app_Armored_extension_ctrl.c
+        Self_core/App/Armored/gimbal/app_Armored_extension_ctrl.h
+        Self_core/App/Armored/chassis/app_Armored_keymap.c
+        Self_core/App/Armored/chassis/app_Armored_keymap.h
+        Self_core/App/common/input/app_input.c
+        Self_core/App/common/input/app_input.h
+        Self_core/App/Armored/chassis/app_Armored_cmd.h)
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
