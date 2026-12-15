@@ -13,6 +13,7 @@
 // ─── 固定协议布局 ─────────────────────────────────
 
 #define DRV_VOFA_CHANNEL_COUNT  9U
+#define DRV_VOFA_MAX_CHANNEL_COUNT 16U
 #define DRV_VOFA_TAIL_SIZE      4U
 #define DRV_VOFA_DATA_SIZE      (DRV_VOFA_CHANNEL_COUNT * sizeof(float))
 #define DRV_VOFA_FRAME_SIZE     (DRV_VOFA_DATA_SIZE + DRV_VOFA_TAIL_SIZE)
@@ -42,6 +43,13 @@ drv_vofa_status_t drv_vofa_pack(const float data[DRV_VOFA_CHANNEL_COUNT],
  * @brief  初始化 VOFA (BSP 适配版)
  */
 void drv_vofa_port_init(void);
+
+/** Pack a variable-length frame. frame_size is the caller's buffer size in bytes. */
+drv_vofa_status_t drv_vofa_pack_n(const float *data, size_t count,
+                                 uint8_t *frame, size_t frame_size);
+
+/** Send a variable-length frame, using the same nonblocking UART1 transport. */
+drv_vofa_status_t drv_vofa_port_send_n(const float *data, size_t count);
 
 /**
  * @brief  打包并通过 UART1 非阻塞发送一帧 VOFA 数据

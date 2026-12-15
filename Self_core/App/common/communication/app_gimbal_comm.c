@@ -11,6 +11,7 @@
 #include "bsp_can.h"
 #include "drv_dbus.h"
 #include "lib_math.h"
+#include "app_sentry_velocity_ramp.h"
 
 #include <string.h>
 
@@ -21,6 +22,8 @@
 static app_gimbal_comm_rx_t s_rx;
 static volatile uint8_t s_radar_is_pending;
 static volatile uint8_t s_updated_mask;
+static uint8_t s_has_radar_command;
+static app_sentry_velocity_ramp_t s_can_chassis_ramp;
 
 /** 0x233 实际提交给 BSP 的帧；保留外部符号供 Keil Watch 核对运行中的固件与字节。
  *  accepted_count 仅表示 BSP 接受，不能作为 CAN 总线 ACK 或上位机收到的证明。
@@ -133,6 +136,8 @@ void app_gimbal_comm_init(void)
     memset(&s_rx, 0, sizeof(s_rx));
     s_radar_is_pending = 0U;
     s_updated_mask = 0U;
+    s_has_radar_command = 0U;
+    s_can_chassis_ramp = (app_sentry_velocity_ramp_t){0};
 
     bsp_can_rx_reg(&hcan1, APP_GIMBAL_CAN_ID_RADAR_SPEED,
                                  on_radar_cmd);
@@ -212,7 +217,14 @@ void app_gimbal_comm_process(void)
         .source = APP_GIMBAL_INPUT_CAN,
     };
     (void)app_gimbal_comm_dbus_rx(&input);
-    if (is_pending && input.source == APP_GIMBAL_INPUT_CAN) {
+    if (input.source != APP_GIMBAL_INPUT_CAN) {
+        s_has_radar_command = 0U;
+        s_can_chassis_ramp = (app_sentry_velocity_ramp_t){0};
+        return;
+    }
+    if (is_pending) s_has_radar_command = 1U;
+    /* 即使上位机只发送一次速度，也持续推进斜坡并更新坐标变换。 */
+    if (s_has_radar_command) {
         gimbal_forward_chassis_speed_cmd(&cmd);
     }
 }
@@ -231,7 +243,11 @@ static void gimbal_forward_chassis_speed_cmd(const app_gimbal_radar_cmd_t *cmd)
     memcpy(data, cmd, sizeof(data));
 
     /* 0x120 的 vx/vy 是云台坐标系；发给底盘前转为底盘坐标系。 */
-    app_sentry_gimbal_velocity_to_chassis((float)cmd->vx, (float)cmd->vy,
+    app_sentry_velocity_ramp_update_for_motion(&s_can_chassis_ramp,
+        lib_clamp((float)cmd->vx, -SENTRY_CHASSIS_VX_TAR_SPEED_MAX, SENTRY_CHASSIS_VX_TAR_SPEED_MAX),
+        lib_clamp((float)cmd->vy, -SENTRY_CHASSIS_VY_TAR_SPEED_MAX, SENTRY_CHASSIS_VY_TAR_SPEED_MAX),
+        (float)cmd->vz * APP_CHASSIS_OMEGA_RAD_S_PER_LSB, 0.005f);
+    app_sentry_gimbal_velocity_to_chassis(s_can_chassis_ramp.x, s_can_chassis_ramp.y,
                                           &vx_chassis, &vy_chassis);
     vx_rounded = lroundf(vx_chassis);
     vy_rounded = lroundf(vy_chassis);

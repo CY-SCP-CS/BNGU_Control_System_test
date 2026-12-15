@@ -59,3 +59,4 @@ cmake-build-*/
 !/tests/run_referee_2027.ps1
 !/tests/stubs_referee/
 !/tests/chassis/
+MDK-ARM/BNGU_Control_System_Gimbal/

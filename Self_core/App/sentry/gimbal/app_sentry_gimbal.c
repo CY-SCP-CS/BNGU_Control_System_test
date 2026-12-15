@@ -20,6 +20,7 @@
 #include "project_cfg.h"
 
 #include "app_sentry_common.h"
+#include "app_sentry_velocity_ramp.h"
 #include "app_gimbal_comm.h"
 #include "app_chassis_comm.h"
 
@@ -29,6 +30,9 @@
 #define GIMBAL_MOTOR_COUNT            6U
 #define GIMBAL_AXIS_COUNT             3U
 #define GIMBAL_CHASSIS_OMEGA_TIMEOUT_MS 20U
+
+/* 遥控平移在输入坐标系规划，不依赖轮速估计的自转角速度。 */
+static app_sentry_velocity_ramp_t s_remote_chassis_ramp;
 
 /** 云台电机在反馈表和发送电流帧中的索引。 */
 enum {
@@ -426,6 +430,7 @@ static void launcher_reset(void)
 
 static void gimbal_reset(void)
 {
+    s_remote_chassis_ramp = (app_sentry_velocity_ramp_t){0};
     memset(s_motor_state.current, 0, sizeof(s_motor_state.current));
     s_command_state.data.fire = APP_SENTRY_FIRE_OFF;
     s_command_state.data.yaw_tar_speed = 0.0f;
@@ -460,6 +465,7 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
     (void)app_gimbal_comm_read_rx(&can_rx, &updated_mask);
 
     if (s_chassis_state.input_source != input->source) {
+        s_remote_chassis_ramp = (app_sentry_velocity_ramp_t){0};
         /* 切换后等待新 CAN 帧；遥控模式则立即按当前 S1 挡位控制发射。 */
         updated_mask = 0U;
         s_command_state.data.fire = APP_SENTRY_FIRE_OFF;
@@ -478,6 +484,7 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
     s_chassis_state.input_source = input->source;
     s_chassis_state.emergency_stop = (input->source == APP_GIMBAL_INPUT_ESTOP);
     if (s_chassis_state.emergency_stop) {
+        s_remote_chassis_ramp = (app_sentry_velocity_ramp_t){0};
         s_chassis_state.vx_tar_speed = 0;
         s_chassis_state.vy_tar_speed = 0;
         s_chassis_state.vw_tar_speed = 0;
@@ -520,10 +527,13 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
 
     float vx_gimbal_tar_speed = input->chassis_vx_norm * SENTRY_CHASSIS_VX_TAR_SPEED_MAX;
     float vy_gimbal_tar_speed = input->chassis_vy_norm * SENTRY_CHASSIS_VY_TAR_SPEED_MAX;
+    app_sentry_velocity_ramp_update_for_motion(&s_remote_chassis_ramp,
+        vx_gimbal_tar_speed, vy_gimbal_tar_speed,
+        input->chassis_omega_norm * SENTRY_CHASSIS_VW_TAR_SPEED_MAX, 0.001f);
     float camera_yaw_rel_angle = gimbal_coord_trans();
     float vx_chassis_tar_speed;
     float vy_chassis_tar_speed;
-    app_sentry_gimbal_velocity_to_chassis(vx_gimbal_tar_speed, vy_gimbal_tar_speed,
+    app_sentry_gimbal_velocity_to_chassis(s_remote_chassis_ramp.x, s_remote_chassis_ramp.y,
                                           &vx_chassis_tar_speed, &vy_chassis_tar_speed);
     s_chassis_state.yaw_rel_angle = camera_yaw_rel_angle;
     s_chassis_state.vx_tar_speed = (int16_t)lroundf(vx_chassis_tar_speed);
