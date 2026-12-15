@@ -61,8 +61,8 @@ static void test_speed_ramp(void)
     s_motion_state.cmd_speed.vy_speed = SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
     s_motion_state.cmd_speed.vw_speed = 1.5f;
     for (int n = 0; n < 1000; ++n) chassis_ramp_update(0.001f);
-    NEAR(s_motion_state.tar_speed.vx_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * 0.70710678f, 0.1f);
-    NEAR(s_motion_state.tar_speed.vy_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * 0.70710678f, 0.1f);
+    NEAR(s_motion_state.tar_speed.vx_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, 0.1f);
+    NEAR(s_motion_state.tar_speed.vy_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, 0.1f);
     NEAR(s_motion_state.tar_speed.vw_speed, 1.5f, 0.0001f);
 
     /* 任意连续变向：每步平移向量长度和角速度增量均满足独立上限。 */
@@ -76,7 +76,7 @@ static void test_speed_ramp(void)
         float dx = s_motion_state.tar_speed.vx_speed - previous.vx_speed;
         float dy = s_motion_state.tar_speed.vy_speed - previous.vy_speed;
         float step = sqrtf(dx * dx + dy * dy);
-        NEAR(fminf(step, fmaxf(SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2,
+        if (!s_motion_state.planar_ramp.spin_bypass) NEAR(fminf(step, fmaxf(SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2,
                               SENTRY_CHASSIS_LINEAR_DECEL_MM_S2) * 0.001f), step, 0.001f);
         float dw = fabsf(s_motion_state.tar_speed.vw_speed - previous.vw_speed);
         NEAR(fminf(dw, fmaxf(SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2,

@@ -33,6 +33,13 @@
 #define SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2 20.0f // 旋转加速度，rad/s^2。
 #define SENTRY_CHASSIS_ANGULAR_DECEL_RAD_S2 40.0f // 旋转减速度，rad/s^2。
 
+/* 明显自转时跳过平移斜坡；旋转加减速斜坡保持。
+ * 根据旋转指令及其加减速过程判断，阈值滞回避免中位抖动反复切换。
+ */
+#define SENTRY_CHASSIS_SPIN_BYPASS_ENABLE 1
+#define SENTRY_CHASSIS_SPIN_ENTER_RAD_S 0.5f
+#define SENTRY_CHASSIS_SPIN_EXIT_RAD_S  0.3f
+
 /* 舵轮编码器标定参考姿态：左轮 +45°、右轮 -45°。 */
 #define SENTRY_SWERVE_0_OFFSET 5760U // 左轮处于 +45° 参考姿态时的编码器值。
 #define SENTRY_SWERVE_1_OFFSET 4837U // 右轮处于 -45° 参考姿态时的编码器值。

@@ -29,6 +29,7 @@
 #include SENTRY_YAW_LQ_CONFIG_HEADER
 
 #include "app_sentry_common.h"
+#include "app_sentry_velocity_ramp.h"
 #include "app_gimbal_comm.h"
 #include "app_chassis_comm.h"
 
@@ -37,6 +38,7 @@
 
 volatile app_sentry_gimbal_debug_t app_sentry_gimbal_debug;
 
+static app_sentry_velocity_ramp_t s_remote_chassis_ramp;
 static app_sentry_gimbal_motor_state_t s_motor_state;
 static app_sentry_gimbal_pose_t s_pose;
 static app_sentry_gimbal_sampling_t s_sampling;
@@ -475,6 +477,7 @@ static void launcher_reset(void)
 
 static void gimbal_reset(void)
 {
+    s_remote_chassis_ramp = (app_sentry_velocity_ramp_t){0};
     lib_lpf_init(&s_yaw_small_rate_lpf,25.0f);
 #if SENTRY_YAW_ID_ENABLE
     app_sentry_yaw_id_abort(&app_sentry_yaw_experiment_state, YAW_ID_GUARD);
@@ -523,6 +526,7 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
     (void)app_gimbal_comm_read_rx(&can_rx, &updated_mask);
 
     if (s_chassis_state.input_source != input->source) {
+        s_remote_chassis_ramp = (app_sentry_velocity_ramp_t){0};
         /* 切换后等待新 CAN 帧；遥控模式则立即按当前 S1 挡位控制发射。 */
         updated_mask = 0U;
         s_command_state.data.fire = APP_SENTRY_FIRE_OFF;
@@ -546,6 +550,7 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
     s_chassis_state.input_source = input->source;
     s_chassis_state.emergency_stop = (input->source == APP_GIMBAL_INPUT_ESTOP);
     if (s_chassis_state.emergency_stop) {
+        s_remote_chassis_ramp = (app_sentry_velocity_ramp_t){0};
         s_chassis_state.vx_tar_speed = 0;
         s_chassis_state.vy_tar_speed = 0;
         s_chassis_state.vw_tar_speed = 0;
@@ -593,9 +598,12 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
 
     float vx_gimbal_tar_speed = input->chassis_vx_norm * SENTRY_CHASSIS_VX_TAR_SPEED_MAX;
     float vy_gimbal_tar_speed = input->chassis_vy_norm * SENTRY_CHASSIS_VY_TAR_SPEED_MAX;
+    app_sentry_velocity_ramp_update_for_motion(&s_remote_chassis_ramp,
+        vx_gimbal_tar_speed, vy_gimbal_tar_speed,
+        input->chassis_omega_norm * SENTRY_CHASSIS_VW_TAR_SPEED_MAX, 0.001f);
     float vx_chassis_tar_speed;
     float vy_chassis_tar_speed;
-    app_sentry_gimbal_velocity_to_chassis(vx_gimbal_tar_speed, vy_gimbal_tar_speed,
+    app_sentry_gimbal_velocity_to_chassis(s_remote_chassis_ramp.x, s_remote_chassis_ramp.y,
                                           &vx_chassis_tar_speed, &vy_chassis_tar_speed);
     s_chassis_state.vx_tar_speed = (int16_t)lroundf(vx_chassis_tar_speed);
     s_chassis_state.vy_tar_speed = (int16_t)lroundf(vy_chassis_tar_speed);
