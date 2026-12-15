@@ -1,10 +1,12 @@
 /**
  * @file    app_sentry_chassis.c
  * @brief   哨兵双舵轮底盘控制实现
- * @note    控制流程：底盘速度指令 → 平移/旋转斜坡 → 逆运动学 → 正运动学 → 车体 PID →
+ * @note    控制流程：底盘指令 → 直行平移斜坡/自转旁路 + 旋转斜坡 → 逆运动学 → 正运动学 → 车体 PID →
  *          力/力矩分配 → 驱动前馈与轮级 PID → 功率缩放 → CAN2 电流输出。
  */
 #include "app_sentry_chassis.h"
+#include "app_sentry_velocity_ramp.h"
+#include "app_sentry_power_model.h"
 
 #include "lib_filter.h"
 #include "lib_math.h"
@@ -26,6 +28,7 @@ volatile app_sentry_chassis_debug_t app_sentry_chassis_debug;
 static app_sentry_chassis_motor_state_t s_motor_state;
 static app_sentry_chassis_motion_state_t s_motion_state;
 static app_sentry_chassis_power_state_t s_power_state = {
+    .model_config = APP_SENTRY_POWER_MODEL_DEFAULT_CONFIG,
     .tar_power = SENTRY_CHASSIS_TAR_POWER,
     .scale = 1.0f,
 };
@@ -67,7 +70,13 @@ static const app_sentry_chassis_config_t s_config = {
     .referee_timeout_ms = 1000U,
 };
 
+/* TEMP_CHASSIS_VOFA_BEGIN 01_INCLUDE */
+#include "app_sentry_chassis_vofa_debug.h"
+/* TEMP_CHASSIS_VOFA_END 01_INCLUDE */
+
 static uint8_t s_can1_tx_divider;
+static volatile uint8_t s_model_motor_seen_mask, s_model_meter_seen;
+static uint8_t s_model_motor_seen_snapshot, s_model_meter_seen_snapshot;
 
 static const uint8_t s_drive_index[2] = { M_DRIVE_L, M_DRIVE_R };
 static const float s_drive_direction[2] = { -1.0f, 1.0f };
@@ -88,12 +97,12 @@ static void pid_init_all(void)
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
     lib_pid_init(&s_control_state.steer[1], 20000.0f, 20.0f, 10.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
-    lib_pid_init(&s_control_state.drive[0], 20.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+    lib_pid_init(&s_control_state.drive[0], 20.0f, 40.0f, 0.0f, 1.0f, 0.0f,
                  DRV_MOTOR_M3508_CURRENT_MAX, 0.0f,
-                 DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, 0.0f);
-    lib_pid_init(&s_control_state.drive[1], 20.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+                 DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, 4000.0f);
+    lib_pid_init(&s_control_state.drive[1], 20.0f, 40.0f, 0.0f, 1.0f, 0.0f,
                  DRV_MOTOR_M3508_CURRENT_MAX, 0.0f,
-                 DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, 0.0f);
+                 DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, 4000.0f);
     lib_pid_init(&s_control_state.power, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 }
@@ -120,10 +129,17 @@ void app_sentry_chassis_init(void)
 {
     memset(&s_motion_state.cmd_speed, 0, sizeof(s_motion_state.cmd_speed));
     memset(&s_motion_state.tar_speed, 0, sizeof(s_motion_state.tar_speed));
+    memset(&s_motion_state.planar_ramp,0,sizeof(s_motion_state.planar_ramp));
     lib_lpf_init(&s_power_state.measure_lpf, s_config.power_cutoff_hz);
     lib_lpf_init(&s_motion_state.omega_tx_lpf, s_config.omega_cutoff_hz);
     pid_init_all();
+    s_model_motor_seen_mask = s_model_motor_seen_snapshot = 0U;
+    s_model_meter_seen = s_model_meter_seen_snapshot = 0U;
+    memset(&s_power_state.model, 0, sizeof(s_power_state.model));
     s_can1_tx_divider = 0U;
+    /* TEMP_CHASSIS_VOFA_BEGIN 02_INIT */
+    chassis_vofa_debug_reset();
+    /* TEMP_CHASSIS_VOFA_END 02_INIT */
     drv_super_cap_init(&s_super_cap);
     memset(&s_super_cap_control, 0, sizeof(s_super_cap_control));
     s_super_cap_tx_tick_ms = bsp_tim_get_tick_ms() - s_config.super_cap_tx_interval_ms;
@@ -149,6 +165,7 @@ void app_sentry_chassis_ctrl(void)
     /* 复制 CAN 中断写入的反馈，确保本周期使用一致的数据。 */
     __disable_irq();
     memcpy(s_motor_state.feedback, s_motor_state.rx, sizeof(s_motor_state.feedback));
+    s_model_motor_seen_snapshot = s_model_motor_seen_mask;
     __set_PRIMASK(irq_state);
 
     (void)app_chassis_comm_read_rx(&comm_rx);
@@ -174,6 +191,9 @@ void app_sentry_chassis_ctrl(void)
         if (is_can1_tx_due) {
             chassis_can1_tx();
         }
+        /* TEMP_CHASSIS_VOFA_BEGIN 04_ESTOP_SEND */
+        chassis_vofa_debug_send();
+        /* TEMP_CHASSIS_VOFA_END 04_ESTOP_SEND */
         chassis_debug_publish();
         return;
     }
@@ -186,8 +206,6 @@ void app_sentry_chassis_ctrl(void)
     s_motion_state.cmd_speed.vw_speed = lib_clamp(
         (float)can_cmd.vz * APP_CHASSIS_OMEGA_RAD_S_PER_LSB,
         -SENTRY_CHASSIS_VW_TAR_SPEED_MAX, SENTRY_CHASSIS_VW_TAR_SPEED_MAX);
-    chassis_ramp_update(0.001f);
-
     /* 根据转向编码器和驱动转速更新两个舵轮当前状态。 */
     s_motion_state.wheel_cur[0].steer_angle = lib_rad_norm(
         SENTRY_SWERVE_L_CAL_ANGLE + SENTRY_STEER_L_DIRECTION
@@ -206,8 +224,28 @@ void app_sentry_chassis_ctrl(void)
     s_motion_state.wheel_cur[0].drive_reversed = 0U;
     s_motion_state.wheel_cur[1].drive_reversed = 0U;
 
-    inverse_kinematics(&s_motion_state.tar_speed);
     forward_kinematics();
+    /* 回中时舍弃尚未实现的规划速度，避免减速阶段继续追赶旧目标。 */
+    if (s_motion_state.cmd_speed.vx_speed == 0.0f
+        && s_motion_state.cmd_speed.vy_speed == 0.0f) {
+        float vx = s_motion_state.tar_speed.vx_speed;
+        float vy = s_motion_state.tar_speed.vy_speed;
+        float speed_squared = vx * vx + vy * vy;
+        if (speed_squared > 0.0f) {
+            float scale = lib_clamp((vx * s_motion_state.cur_speed.vx_speed
+                + vy * s_motion_state.cur_speed.vy_speed) / speed_squared, 0.0f, 1.0f);
+            s_motion_state.tar_speed.vx_speed *= scale;
+            s_motion_state.tar_speed.vy_speed *= scale;
+        }
+    }
+    if (s_motion_state.cmd_speed.vw_speed == 0.0f
+        && s_motion_state.tar_speed.vw_speed != 0.0f) {
+        s_motion_state.tar_speed.vw_speed *= lib_clamp(
+            s_motion_state.cur_speed.vw_speed / s_motion_state.tar_speed.vw_speed,
+            0.0f, 1.0f);
+    }
+    chassis_ramp_update(0.001f);
+    inverse_kinematics(&s_motion_state.tar_speed);
     (void)lib_lpf_update(&s_motion_state.omega_tx_lpf,
                          s_motion_state.cur_speed.vw_speed, 0.001f);
     chassis_pid();
@@ -223,6 +261,9 @@ void app_sentry_chassis_ctrl(void)
            sizeof(s_motion_state.wheel_cur));
     s_chassis_state.cur_speed = s_motion_state.cur_speed;
     power_publish();
+    /* TEMP_CHASSIS_VOFA_BEGIN 03_SEND */
+    chassis_vofa_debug_send();
+    /* TEMP_CHASSIS_VOFA_END 03_SEND */
     chassis_debug_publish();
 }
 static void on_motor_feedback(uint32_t std_id, uint8_t *data,
@@ -244,6 +285,8 @@ static void on_motor_feedback(uint32_t std_id, uint8_t *data,
         drv_motor_solve_dji(data, &decoded);
         s_motor_state.rx[motor_index].angle = decoded.angle;
         s_motor_state.rx[motor_index].speed = decoded.speed;
+        s_motor_state.rx[motor_index].current = decoded.current;
+        s_model_motor_seen_mask |= (uint8_t)(1U << motor_index);
     }
 }
 
@@ -261,6 +304,10 @@ static void on_power_measure_feedback(uint32_t std_id, uint8_t *data, uint8_t le
     }
 
     s_power_state.rx = measured_power;
+    s_model_meter_seen = 1U;
+    /* TEMP_CHASSIS_VOFA_BEGIN 05_METER_COUNT */
+    chassis_vofa_debug_meter_received();
+    /* TEMP_CHASSIS_VOFA_END 05_METER_COUNT */
 }
 
 static void on_super_cap_feedback(uint32_t std_id, uint8_t *data, uint8_t len)
@@ -318,6 +365,7 @@ static void chassis_reset(void)
     memset(s_motor_state.current, 0, sizeof(s_motor_state.current));
     memset(&s_motion_state.cmd_speed, 0, sizeof(s_motion_state.cmd_speed));
     memset(&s_motion_state.tar_speed, 0, sizeof(s_motion_state.tar_speed));
+    memset(&s_motion_state.planar_ramp, 0, sizeof(s_motion_state.planar_ramp));
     memset(&s_motion_state.cur_speed, 0, sizeof(s_motion_state.cur_speed));
     lib_lpf_init(&s_motion_state.omega_tx_lpf, s_config.omega_cutoff_hz);
     memset(&s_chassis_state, 0, sizeof(s_chassis_state));
@@ -328,22 +376,20 @@ static void chassis_reset(void)
 static void chassis_ramp_update(float dt)
 {
 #if SENTRY_CHASSIS_RAMP_ENABLE
-    float dx = s_motion_state.cmd_speed.vx_speed - s_motion_state.tar_speed.vx_speed;
-    float dy = s_motion_state.cmd_speed.vy_speed - s_motion_state.tar_speed.vy_speed;
-    float distance = sqrtf(dx * dx + dy * dy);
-    float max_step = SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * dt;
-
-    /* x/y 共用比例，斜向变化率不会增大到 sqrt(2) 倍。 */
-    if (distance > max_step) {
-        float scale = max_step / distance;
-        s_motion_state.tar_speed.vx_speed += dx * scale;
-        s_motion_state.tar_speed.vy_speed += dy * scale;
-    } else {
-        s_motion_state.tar_speed.vx_speed = s_motion_state.cmd_speed.vx_speed;
-        s_motion_state.tar_speed.vy_speed = s_motion_state.cmd_speed.vy_speed;
-    }
+    /* 仅凭现有 0x111 指令工作，不要求云台新增斜坡或角度报文。
+     * 有明显自转指令时旁路平移限速，保持原本实测正常的方向变换。
+     */
+    s_motion_state.planar_ramp.x=s_motion_state.tar_speed.vx_speed;
+    s_motion_state.planar_ramp.y=s_motion_state.tar_speed.vy_speed;
+    app_sentry_velocity_ramp_update_for_motion(&s_motion_state.planar_ramp,
+        s_motion_state.cmd_speed.vx_speed, s_motion_state.cmd_speed.vy_speed,
+        s_motion_state.cmd_speed.vw_speed, dt);
+    s_motion_state.tar_speed.vx_speed = s_motion_state.planar_ramp.x;
+    s_motion_state.tar_speed.vy_speed = s_motion_state.planar_ramp.y;
     float dw = s_motion_state.cmd_speed.vw_speed - s_motion_state.tar_speed.vw_speed;
-    float max_angular_step = SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2 * dt;
+    float max_angular_step = (dw * s_motion_state.tar_speed.vw_speed < 0.0f
+        ? SENTRY_CHASSIS_ANGULAR_DECEL_RAD_S2
+        : SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2) * dt;
     s_motion_state.tar_speed.vw_speed += lib_clamp(dw, -max_angular_step, max_angular_step);
 #else
     (void)dt;
@@ -473,6 +519,15 @@ static void power_update(void)
     s_power_state.measured_power = fmaxf(s_power_state.measure_lpf.out, 0.0f);
     s_chassis_state.battery_voltage = measured_power.bat_v / 100.0f;
     s_chassis_state.battery_current = measured_power.bat_i / 100.0f;
+    /* Feedback-only estimate; raw torque current and rotor RPM share the motor's sign. */
+    int16_t current_raw[MOTOR_COUNT], rotor_rpm[MOTOR_COUNT];
+    for (unsigned i = 0U; i < MOTOR_COUNT; ++i) {
+        current_raw[i] = s_motor_state.feedback[i].current;
+        rotor_rpm[i] = s_motor_state.feedback[i].speed;
+    }
+    app_sentry_power_model_evaluate(&s_power_state.model_config, current_raw, rotor_rpm,
+        s_model_motor_seen_snapshot, measured_power.power, s_model_meter_seen_snapshot,
+        s_power_state.tar_power, &s_power_state.model);
 }
 
 static void power_measure_read_snapshot(drv_power_data_t *power)
@@ -481,6 +536,10 @@ static void power_measure_read_snapshot(drv_power_data_t *power)
 
     __disable_irq();
     *power = s_power_state.rx;
+    s_model_meter_seen_snapshot = s_model_meter_seen;
+    /* TEMP_CHASSIS_VOFA_BEGIN 06_METER_SNAPSHOT */
+    chassis_vofa_debug_meter_snapshot();
+    /* TEMP_CHASSIS_VOFA_END 06_METER_SNAPSHOT */
     __set_PRIMASK(irq_state);
 }
 

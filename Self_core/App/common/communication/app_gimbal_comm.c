@@ -12,6 +12,7 @@
 #include "bsp_tim.h"
 #include "drv_dbus.h"
 #include "lib_math.h"
+#include "app_sentry_velocity_ramp.h"
 
 #include <string.h>
 
@@ -22,6 +23,9 @@
 static app_gimbal_comm_rx_t s_rx;
 static volatile uint8_t s_radar_is_pending;
 static volatile uint8_t s_updated_mask;
+static uint8_t s_has_radar_command;
+static volatile uint32_t s_radar_command_tick_ms;
+static app_sentry_velocity_ramp_t s_can_chassis_ramp;
 static uint32_t s_test_sequence;
 static uint32_t s_test_tx_tick_ms;
 
@@ -51,6 +55,7 @@ static void on_radar_cmd(uint32_t std_id, uint8_t *data, uint8_t len)
     }
     memcpy(&s_rx.radar_speed, data, sizeof(s_rx.radar_speed));
     s_updated_mask |= APP_GIMBAL_COMM_UPDATE_RADAR_SPEED;
+    s_radar_command_tick_ms=bsp_tim_get_tick_ms();
     s_radar_is_pending = 1;
 }
 
@@ -136,6 +141,8 @@ void app_gimbal_comm_init(void)
     memset(&s_rx, 0, sizeof(s_rx));
     s_radar_is_pending = 0U;
     s_updated_mask = 0U;
+    s_has_radar_command = 0U;
+    s_can_chassis_ramp = (app_sentry_velocity_ramp_t){0};
     s_test_sequence = 0U;
     s_test_tx_tick_ms = bsp_tim_get_tick_ms();
 
@@ -211,13 +218,27 @@ void app_gimbal_comm_process(void)
     __disable_irq();
     uint8_t is_pending = s_radar_is_pending;
     app_gimbal_radar_cmd_t cmd = s_rx.radar_speed;
+    uint32_t received_ms=s_radar_command_tick_ms;
     s_radar_is_pending = 0;
     __set_PRIMASK(irq_state);
     app_gimbal_dbus_input_t input = {
         .source = APP_GIMBAL_INPUT_CAN,
     };
     (void)app_gimbal_comm_dbus_rx(&input);
-    if (is_pending && input.source == APP_GIMBAL_INPUT_CAN) {
+    if (input.source != APP_GIMBAL_INPUT_CAN) {
+        s_has_radar_command = 0U;
+        s_can_chassis_ramp = (app_sentry_velocity_ramp_t){0};
+        return;
+    }
+    /* Re-forwarding an old command must not keep chassis watchdog alive forever. */
+    if ((uint32_t)(bsp_tim_get_tick_ms()-received_ms)>=100U) {
+        s_has_radar_command=0U;
+        s_can_chassis_ramp=(app_sentry_velocity_ramp_t){0};
+        return;
+    }
+    if (is_pending) s_has_radar_command = 1U;
+    /* 即使上位机只发送一次速度，也持续推进斜坡并更新坐标变换。 */
+    if (s_has_radar_command) {
         gimbal_forward_chassis_speed_cmd(&cmd);
     }
 }
@@ -236,7 +257,11 @@ static void gimbal_forward_chassis_speed_cmd(const app_gimbal_radar_cmd_t *cmd)
     memcpy(data, cmd, sizeof(data));
 
     /* 0x120 的 vx/vy 是云台坐标系；发给底盘前转为底盘坐标系。 */
-    app_sentry_gimbal_velocity_to_chassis((float)cmd->vx, (float)cmd->vy,
+    app_sentry_velocity_ramp_update_for_motion(&s_can_chassis_ramp,
+        lib_clamp((float)cmd->vx, -SENTRY_CHASSIS_VX_TAR_SPEED_MAX, SENTRY_CHASSIS_VX_TAR_SPEED_MAX),
+        lib_clamp((float)cmd->vy, -SENTRY_CHASSIS_VY_TAR_SPEED_MAX, SENTRY_CHASSIS_VY_TAR_SPEED_MAX),
+        (float)cmd->vz * APP_CHASSIS_OMEGA_RAD_S_PER_LSB, 0.005f);
+    app_sentry_gimbal_velocity_to_chassis(s_can_chassis_ramp.x, s_can_chassis_ramp.y,
                                           &vx_chassis, &vy_chassis);
     vx_rounded = lroundf(vx_chassis);
     vy_rounded = lroundf(vy_chassis);

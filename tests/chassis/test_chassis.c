@@ -49,7 +49,9 @@ static void test_speed_ramp(void)
     NEAR(s_motion_state.tar_speed.vx_speed, 0.0f, 0.01f);
     s_motion_state.tar_speed.vx_speed = SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
     s_motion_state.cmd_speed.vx_speed = -SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
-    for (int n = 0; n < 1000; ++n) chassis_ramp_update(0.001f);
+    int brake_steps = (int)lroundf(1000.0f * SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2
+                                   / SENTRY_CHASSIS_LINEAR_DECEL_MM_S2);
+    for (int n = 0; n < brake_steps; ++n) chassis_ramp_update(0.001f);
     NEAR(s_motion_state.tar_speed.vx_speed, 0.0f, 0.01f);
     for (int n = 0; n < 1000; ++n) chassis_ramp_update(0.001f);
     NEAR(s_motion_state.tar_speed.vx_speed, -SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, 0.01f);
@@ -59,8 +61,8 @@ static void test_speed_ramp(void)
     s_motion_state.cmd_speed.vy_speed = SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
     s_motion_state.cmd_speed.vw_speed = 1.5f;
     for (int n = 0; n < 1000; ++n) chassis_ramp_update(0.001f);
-    NEAR(s_motion_state.tar_speed.vx_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * 0.70710678f, 0.1f);
-    NEAR(s_motion_state.tar_speed.vy_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * 0.70710678f, 0.1f);
+    NEAR(s_motion_state.tar_speed.vx_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, 0.1f);
+    NEAR(s_motion_state.tar_speed.vy_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, 0.1f);
     NEAR(s_motion_state.tar_speed.vw_speed, 1.5f, 0.0001f);
 
     /* 任意连续变向：每步平移向量长度和角速度增量均满足独立上限。 */
@@ -74,9 +76,11 @@ static void test_speed_ramp(void)
         float dx = s_motion_state.tar_speed.vx_speed - previous.vx_speed;
         float dy = s_motion_state.tar_speed.vy_speed - previous.vy_speed;
         float step = sqrtf(dx * dx + dy * dy);
-        NEAR(fminf(step, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * 0.001f), step, 0.001f);
+        if (!s_motion_state.planar_ramp.spin_bypass) NEAR(fminf(step, fmaxf(SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2,
+                              SENTRY_CHASSIS_LINEAR_DECEL_MM_S2) * 0.001f), step, 0.001f);
         float dw = fabsf(s_motion_state.tar_speed.vw_speed - previous.vw_speed);
-        NEAR(fminf(dw, SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2 * 0.001f), dw, 0.00001f);
+        NEAR(fminf(dw, fmaxf(SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2,
+                            SENTRY_CHASSIS_ANGULAR_DECEL_RAD_S2) * 0.001f), dw, 0.00001f);
     }
 #else
     s_motion_state.cmd_speed = (app_sentry_chassis_speed_t){ SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, -500.0f, 1.5f };
@@ -115,10 +119,38 @@ static void test_ramp_control_integration(void)
     NEAR(s_motion_state.tar_speed.vx_speed, 0.0f, 0.0f);
 }
 
+static void test_release_with_lagging_feedback(void)
+{
+#if SENTRY_CHASSIS_RAMP_ENABLE
+    for (int measured_speed = 0; measured_speed <= 500; measured_speed += 500) {
+        reset_state();
+        s_motion_state.tar_speed.vx_speed = 3000.0f;
+        int rpm = (int)lroundf((float)measured_speed * 60.0f * DRV_MOTOR_M3508_REDUCTION
+                              / (2.0f * LIB_PI * SENTRY_WHEEL_RADIUS));
+        s_motor_state.rx[M_DRIVE_L].speed = -rpm;
+        s_motor_state.rx[M_DRIVE_R].speed = rpm;
+        s_motor_state.rx[M_STEER_L].angle = (SENTRY_SWERVE_0_OFFSET + 8192 - 1024) % 8192;
+        s_motor_state.rx[M_STEER_R].angle = (SENTRY_SWERVE_1_OFFSET + 1024) % 8192;
+        /* 遥控回中，而规划速度高于实测速度；首周期不应继续加速。 */
+        app_sentry_chassis_ctrl();
+        if (measured_speed == 0) {
+            NEAR(s_motion_state.tar_speed.vx_speed, 0.0f, 0.001f);
+            NEAR(s_motor_state.current[M_DRIVE_L], 0, 0);
+            NEAR(s_motor_state.current[M_DRIVE_R], 0, 0);
+        } else {
+            NEAR(s_motion_state.tar_speed.vx_speed < s_motion_state.cur_speed.vx_speed, 1, 0);
+            NEAR(s_motor_state.current[M_DRIVE_L] > 0, 1, 0);
+            NEAR(s_motor_state.current[M_DRIVE_R] < 0, 1, 0);
+        }
+    }
+#endif
+}
+
 int main(void)
 {
     test_speed_ramp();
     test_ramp_control_integration();
+    test_release_with_lagging_feedback();
     printf("PASS: %u assertions (ramp=%d)\n", assertions, SENTRY_CHASSIS_RAMP_ENABLE);
     return 0;
 }

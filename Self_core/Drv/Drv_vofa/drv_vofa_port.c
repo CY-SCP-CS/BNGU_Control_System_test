@@ -8,7 +8,7 @@
 // ─── Port: BSP 适配 ─────────────────────────────
 #include "bsp_uart.h"
 
-static uint8_t s_tx_frame[DRV_VOFA_FRAME_SIZE];
+static uint8_t s_tx_frame[DRV_VOFA_MAX_CHANNEL_COUNT * sizeof(float) + DRV_VOFA_TAIL_SIZE];
 static volatile uint8_t s_tx_busy;
 
 static void drv_vofa_port_tx_cplt(UART_HandleTypeDef *huart)
@@ -26,6 +26,11 @@ void drv_vofa_port_init(void)
 
 drv_vofa_status_t drv_vofa_port_send(const float data[DRV_VOFA_CHANNEL_COUNT])
 {
+    return drv_vofa_port_send_n(data, DRV_VOFA_CHANNEL_COUNT);
+}
+
+drv_vofa_status_t drv_vofa_port_send_n(const float *data, size_t count)
+{
     drv_vofa_status_t pack_status;
     uint32_t irq_state;
 
@@ -39,17 +44,23 @@ drv_vofa_status_t drv_vofa_port_send(const float data[DRV_VOFA_CHANNEL_COUNT])
     s_tx_busy = 1U;
     __set_PRIMASK(irq_state);
 
-    pack_status = drv_vofa_pack(data, s_tx_frame);
+    pack_status = drv_vofa_pack_n(data, count, s_tx_frame, sizeof(s_tx_frame));
     if (pack_status != DRV_VOFA_OK) {
         s_tx_busy = 0U;
         return pack_status;
     }
 
-    if (bsp_uart_tx(&huart1, s_tx_frame,
-                    (uint16_t)sizeof(s_tx_frame)) != HAL_OK) {
+    const uint16_t frame_size = (uint16_t)(count * sizeof(float) + DRV_VOFA_TAIL_SIZE);
+    if (bsp_uart_tx(&huart1, s_tx_frame, frame_size) != HAL_OK) {
         s_tx_busy = 0U;
         return DRV_VOFA_ERR_UART;
     }
 
     return DRV_VOFA_OK;
+}
+
+drv_vofa_status_t drv_vofa_port_send_channels(const float *data,size_t count)
+{
+    if(count>DRV_VOFA_CHANNEL_COUNT) return DRV_VOFA_ERR_ARGUMENT;
+    return drv_vofa_port_send_n(data,count);
 }
