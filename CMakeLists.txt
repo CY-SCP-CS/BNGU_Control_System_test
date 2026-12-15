@@ -114,6 +114,10 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/common/system/app_init.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/chassis/app_sentry_chassis.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/app_sentry_gimbal.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/identification/app_sentry_yaw_uart.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/identification/app_sentry_yaw_experiment.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/identification/app_sentry_yaw_id.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/app_sentry_yaw_eso.c
 )
 
 # Add include paths

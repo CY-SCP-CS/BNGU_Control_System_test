@@ -661,6 +661,26 @@
               <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_gimbal.c</FilePath>
             </File>
             <File>
+              <FileName>app_sentry_yaw_uart.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\identification\app_sentry_yaw_uart.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_experiment.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\identification\app_sentry_yaw_experiment.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_id.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\identification\app_sentry_yaw_id.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_eso.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_eso.c</FilePath>
+            </File>
+            <File>
               <FileName>app_sentry_common.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\sentry\app_sentry_common.h</FilePath>

@@ -186,8 +186,6 @@ void app_sentry_chassis_ctrl(void)
     s_motion_state.cmd_speed.vw_speed = lib_clamp(
         (float)can_cmd.vz * APP_CHASSIS_OMEGA_RAD_S_PER_LSB,
         -SENTRY_CHASSIS_VW_TAR_SPEED_MAX, SENTRY_CHASSIS_VW_TAR_SPEED_MAX);
-    chassis_ramp_update(0.001f);
-
     /* 根据转向编码器和驱动转速更新两个舵轮当前状态。 */
     s_motion_state.wheel_cur[0].steer_angle = lib_rad_norm(
         SENTRY_SWERVE_L_CAL_ANGLE + SENTRY_STEER_L_DIRECTION
@@ -206,8 +204,28 @@ void app_sentry_chassis_ctrl(void)
     s_motion_state.wheel_cur[0].drive_reversed = 0U;
     s_motion_state.wheel_cur[1].drive_reversed = 0U;
 
-    inverse_kinematics(&s_motion_state.tar_speed);
     forward_kinematics();
+    /* 回中时舍弃尚未实现的规划速度，避免减速阶段继续追赶旧目标。 */
+    if (s_motion_state.cmd_speed.vx_speed == 0.0f
+        && s_motion_state.cmd_speed.vy_speed == 0.0f) {
+        float vx = s_motion_state.tar_speed.vx_speed;
+        float vy = s_motion_state.tar_speed.vy_speed;
+        float speed_squared = vx * vx + vy * vy;
+        if (speed_squared > 0.0f) {
+            float scale = lib_clamp((vx * s_motion_state.cur_speed.vx_speed
+                + vy * s_motion_state.cur_speed.vy_speed) / speed_squared, 0.0f, 1.0f);
+            s_motion_state.tar_speed.vx_speed *= scale;
+            s_motion_state.tar_speed.vy_speed *= scale;
+        }
+    }
+    if (s_motion_state.cmd_speed.vw_speed == 0.0f
+        && s_motion_state.tar_speed.vw_speed != 0.0f) {
+        s_motion_state.tar_speed.vw_speed *= lib_clamp(
+            s_motion_state.cur_speed.vw_speed / s_motion_state.tar_speed.vw_speed,
+            0.0f, 1.0f);
+    }
+    chassis_ramp_update(0.001f);
+    inverse_kinematics(&s_motion_state.tar_speed);
     (void)lib_lpf_update(&s_motion_state.omega_tx_lpf,
                          s_motion_state.cur_speed.vw_speed, 0.001f);
     chassis_pid();
@@ -331,7 +349,11 @@ static void chassis_ramp_update(float dt)
     float dx = s_motion_state.cmd_speed.vx_speed - s_motion_state.tar_speed.vx_speed;
     float dy = s_motion_state.cmd_speed.vy_speed - s_motion_state.tar_speed.vy_speed;
     float distance = sqrtf(dx * dx + dy * dy);
-    float max_step = SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * dt;
+    /* 速度增量与当前速度反向时按减速限值处理，包括回中和换向的制动阶段。 */
+    uint8_t is_braking = dx * s_motion_state.tar_speed.vx_speed
+        + dy * s_motion_state.tar_speed.vy_speed < 0.0f;
+    float max_step = (is_braking ? SENTRY_CHASSIS_LINEAR_DECEL_MM_S2
+                                : SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2) * dt;
 
     /* x/y 共用比例，斜向变化率不会增大到 sqrt(2) 倍。 */
     if (distance > max_step) {
@@ -343,7 +365,9 @@ static void chassis_ramp_update(float dt)
         s_motion_state.tar_speed.vy_speed = s_motion_state.cmd_speed.vy_speed;
     }
     float dw = s_motion_state.cmd_speed.vw_speed - s_motion_state.tar_speed.vw_speed;
-    float max_angular_step = SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2 * dt;
+    float max_angular_step = (dw * s_motion_state.tar_speed.vw_speed < 0.0f
+        ? SENTRY_CHASSIS_ANGULAR_DECEL_RAD_S2
+        : SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2) * dt;
     s_motion_state.tar_speed.vw_speed += lib_clamp(dw, -max_angular_step, max_angular_step);
 #else
     (void)dt;

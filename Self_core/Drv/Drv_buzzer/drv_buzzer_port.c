@@ -8,7 +8,7 @@
 // ─── Port: BSP 适配 ─────────────────────────────
 #include "bsp_tim.h"
 
-/* TIM4_CH3 = PD14, PWM 驱动有源蜂鸣器 */
+/* TIM4_CH3 = PD14，PWM 驱动蜂鸣器。 */
 static TIM_HandleTypeDef *s_port_htim = &htim4;
 
 static void port_buzzer_set(uint8_t state)
@@ -32,4 +32,7 @@ static void port_buzzer_set_duty(uint16_t duty)
 void drv_buzzer_port_init(void)
 {
     drv_buzzer_init(port_buzzer_set, port_buzzer_set_freq, port_buzzer_set_duty);
+    /* 默认 50% 占空比；设置频率时 BSP 会按比例保持占空比。 */
+    bsp_tim_pwm_set_compare(s_port_htim, TIM_CHANNEL_3,
+                            (__HAL_TIM_GET_AUTORELOAD(s_port_htim) + 1U) / 2U);
 }

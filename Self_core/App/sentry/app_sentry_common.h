@@ -22,14 +22,16 @@
 #define SENTRY_CHASSIS_ESTOP            (-32768) // 0x111 的 vx 急停保留值。
 
 /* 速度斜坡：平移按二维速度增量模长限制，旋转独立限制，1 kHz 更新。
- * 普通减速、换向同样经过斜坡；急停立即清零。加速度须大于 0。
+ * 普通减速、换向同样经过斜坡；减速限值独立设置，急停立即清零。加减速度须大于 0。
  * 以下为实车试调起点，减小更柔和、增大更跟手。
  */
 #ifndef SENTRY_CHASSIS_RAMP_ENABLE
 #define SENTRY_CHASSIS_RAMP_ENABLE 1
 #endif
-#define SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 3000.0f // 3 m/s^2。
-#define SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2 9.0f  // rad/s^2。
+#define SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 6000.0f // 平移加速度，mm/s^2。
+#define SENTRY_CHASSIS_LINEAR_DECEL_MM_S2 12000.0f // 平移减速度，mm/s^2。
+#define SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2 20.0f // 旋转加速度，rad/s^2。
+#define SENTRY_CHASSIS_ANGULAR_DECEL_RAD_S2 40.0f // 旋转减速度，rad/s^2。
 
 /* 舵轮编码器标定参考姿态：左轮 +45°、右轮 -45°。 */
 #define SENTRY_SWERVE_0_OFFSET 5760U // 左轮处于 +45° 参考姿态时的编码器值。
@@ -79,8 +81,8 @@ typedef struct {
 
 /* CAN 模式下的最低优先级自动巡扫，角度和角速度单位均为 rad、rad/s。 */
 #define SENTRY_GIMBAL_SCAN_ENABLE       1U
-#define SENTRY_GIMBAL_SCAN_YAW_SPEED    (20.0f * LIB_PI / 180.0f) // 持续左转。
-#define SENTRY_GIMBAL_SCAN_PITCH_SPEED  (20.0f * LIB_PI / 180.0f)
+#define SENTRY_GIMBAL_SCAN_YAW_SPEED    (90.0f * LIB_PI / 180.0f) // 持续左转。
+#define SENTRY_GIMBAL_SCAN_PITCH_SPEED  (90.0f * LIB_PI / 180.0f)
 #define SENTRY_GIMBAL_SCAN_PITCH_MIN    SENTRY_GIMBAL_PITCH_MIN
 #define SENTRY_GIMBAL_SCAN_PITCH_MAX    SENTRY_GIMBAL_PITCH_MAX
 #define SENTRY_GIMBAL_CAN_POSE_TIMEOUT_MS 200U

@@ -1,0 +1,36 @@
+/* Production yaw selection; no experiment parameters. */
+#ifndef SENTRY_YAW_CONTROL_CFG_H
+#define SENTRY_YAW_CONTROL_CFG_H
+#define SENTRY_YAW_ALGO_PID 0
+#define SENTRY_YAW_ALGO_LQR 1
+#define SENTRY_YAW_ALGO_LQI 2
+#ifndef SENTRY_YAW_ALGORITHM
+#define SENTRY_YAW_ALGORITHM SENTRY_YAW_ALGO_LQI
+#endif
+#ifndef SENTRY_YAW_LQ_L_LIMIT
+#define SENTRY_YAW_LQ_L_LIMIT 16384U
+#endif
+#ifndef SENTRY_YAW_LQ_S_LIMIT
+#define SENTRY_YAW_LQ_S_LIMIT 16384U
+#endif
+#if SENTRY_YAW_LQ_L_LIMIT < 1 || SENTRY_YAW_LQ_L_LIMIT > 16384 || SENTRY_YAW_LQ_S_LIMIT < 1 || SENTRY_YAW_LQ_S_LIMIT > 16384
+#error "Unsupported LQ trial output limit"
+#endif
+#if SENTRY_YAW_ALGORITHM != SENTRY_YAW_ALGO_PID && SENTRY_YAW_ALGORITHM != SENTRY_YAW_ALGO_LQR && SENTRY_YAW_ALGORITHM != SENTRY_YAW_ALGO_LQI
+#error "Unsupported SENTRY_YAW_ALGORITHM"
+#endif
+
+// ========== 可选扩张状态观测器 ==========
+#define SENTRY_YAW_ESO_OFF 0
+#define SENTRY_YAW_ESO_OBSERVE 1
+#define SENTRY_YAW_ESO_COMPENSATE 2
+#ifndef SENTRY_YAW_ESO_MODE
+#define SENTRY_YAW_ESO_MODE SENTRY_YAW_ESO_OFF
+#endif
+#if SENTRY_YAW_ESO_MODE < 0 || SENTRY_YAW_ESO_MODE > 2
+#error "Unsupported SENTRY_YAW_ESO_MODE"
+#endif
+#if SENTRY_YAW_ESO_MODE == SENTRY_YAW_ESO_COMPENSATE && SENTRY_YAW_ALGORITHM == SENTRY_YAW_ALGO_PID
+#error "Coupled ESO compensation requires LQR or LQI"
+#endif
+#endif
