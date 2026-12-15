@@ -35,8 +35,8 @@ static app_sentry_gimbal_pitch_ff_t s_pitch_ff = {
     .bias_lpf = {.cutoff_hz = 0.3f},
     .dynamic_lpf = {.cutoff_hz = 25.0f},
     .deadband = 0.05f,
-    .gain = 3000.0f,
-    .limit = 1900.0f,
+    .gain = 2000.0f,
+    .limit = 1200.0f,
 };
 static app_sentry_gimbal_command_state_t s_command_state;
 static app_sentry_gimbal_chassis_state_t s_chassis_state = {
@@ -366,7 +366,7 @@ static void pid_init_all(void)
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
     lib_pid_init(&s_pid_yaw_small, 32000.0f, 2100.0f, 2100.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
-    lib_pid_init(&s_pid_pitch, 26000.0f, 1000.0f, 900.0f, 3800.0f, 0.0f,
+    lib_pid_init(&s_pid_pitch, 35000.0f, 1000.0f, 900.0f, 3800.0f, 0.0f,
                  5000.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
     /* 拨弹轮前馈增益为 1，电流指令限幅为 ±3000。 */
     lib_pid_init(&s_pid_disc, 85.0f, 150.0f, 0.0f, 1.0f, 0.0f,
@@ -707,42 +707,25 @@ static void yaw_pid_control(void)
         s_command_state.yaw_tar_angle, yaw_cur_angle);
     float large_yaw_tar_angle = yaw_cur_angle + lib_get_shortest_path(
         lib_rad_norm(s_command_state.yaw_tar_angle + small_yaw_cur_angle), yaw_cur_angle);
-    float large_yaw_cur_speed = SENTRY_GIMBAL_L_YAW_DIR * lib_rpm_to_rad_s(
-        (float)s_motor_state.feedback[MOTOR_YAW_L].speed);
     float small_yaw_cur_speed = SENTRY_GIMBAL_S_YAW_DIR * lib_rpm_to_rad_s(
         (float)s_motor_state.feedback[MOTOR_YAW_S].speed);
-    float chassis_yaw_speed = 0.0f;
     float large_yaw_ground_speed;
     float small_yaw_ground_speed;
-    float chassis_yaw_feedback;
-    uint32_t chassis_omega_rx_tick_ms;
-    uint32_t irq_state;
-    uint8_t has_chassis_omega;
-    uint8_t chassis_omega_is_valid;
     float small_yaw_current;
     float limit_weight = 0.0f;
+    drv_imu_real_t body_gyro;
 
-    irq_state = __get_PRIMASK();
-    __disable_irq();
-    chassis_yaw_feedback = s_chassis_feedback.vw_cur_speed;
-    chassis_omega_rx_tick_ms = s_chassis_feedback.vw_rx_tick_ms;
-    chassis_omega_is_valid = s_chassis_feedback.vw_is_valid;
-    __set_PRIMASK(irq_state);
+    drv_imu_get_body_gyro(s_sampling.instance, &body_gyro);
 
-    has_chassis_omega = chassis_omega_is_valid
-        && (uint32_t)(bsp_tim_get_tick_ms() - chassis_omega_rx_tick_ms)
-            <= s_chassis_feedback.timeout_ms;
-    if (has_chassis_omega) {
-        chassis_yaw_speed = chassis_yaw_feedback;
-    }
-    if (has_chassis_omega) {
-        large_yaw_ground_speed = chassis_yaw_speed + large_yaw_cur_speed;
-        small_yaw_ground_speed = large_yaw_ground_speed + small_yaw_cur_speed;
-    } else {
-        /* 没有可信底盘速度时，维持原来的相对速度阻尼。 */
-        large_yaw_ground_speed = large_yaw_cur_speed;
-        small_yaw_ground_speed = small_yaw_cur_speed;
-    }
+    /*
+     * 大小Yaw统一使用IMU实测角速度：
+     * 小Yaw平台对地角速度 = IMU Z轴角速度；
+     * 大Yaw平台对地角速度 = IMU Z轴角速度 - 小Yaw相对角速度。
+     */
+    large_yaw_ground_speed =
+        body_gyro.z - small_yaw_cur_speed;
+    small_yaw_ground_speed =
+        body_gyro.z;
 
     small_yaw_current = lib_pid_pos_calc(
         &s_pid_yaw_small, small_yaw_tar_angle, yaw_cur_angle,
@@ -963,17 +946,21 @@ static void gimbal_can1_tx(void)
 static void gimbal_vofa_send(void)
 {
     /* 按调试需求选择 data[] 的数据，未使用通道保持为 0。
-     * 当前 I0~I2 为 pitch 目标角、实际角、角速度；I3~I5 为前馈、命令、反馈电流；
-     * I6~I8 为前馈慢基线、滤波加速度、yaw 角速度。 */
+     * 当前 I0~I4 为 pitch 目标角、实际角、角度误差、平台倾角和关节角，deg；
+     * I5 为 pitch 目标角速度，deg/s；I6/I7 为 pitch 命令/反馈电流；
+     * I8 为 pitch 关节速度，rad/s。 */
     float data[DRV_VOFA_CHANNEL_COUNT] = {0};
-    data[0] = lib_rad_to_deg(s_command_state.pitch_tar_angle);
-    data[1] = lib_rad_to_deg(s_pose.euler.pitch);
-    data[2] = s_motor_state.pitch_cur_speed;
-    data[3] = s_pitch_ff.current;
-    data[4] = (float)s_motor_state.current[MOTOR_PITCH];
-    data[5] = (float)s_motor_state.feedback[MOTOR_PITCH].current;
-    data[6] = s_pitch_ff.bias_lpf.out;
-    data[7] = s_pitch_ff.dynamic_lpf.out;
-    data[8] = s_pose.yaw_rate;
+    const float pitch_target = s_command_state.pitch_tar_angle;
+    const float pitch_current = s_pose.euler.pitch;
+    const float pitch_joint = pitch_encoder_angle();
+    data[0] = lib_rad_to_deg(pitch_target);
+    data[1] = lib_rad_to_deg(pitch_current);
+    data[2] = lib_rad_to_deg(pitch_target - pitch_current);
+    data[3] = lib_rad_to_deg(pitch_current + pitch_joint);
+    data[4] = lib_rad_to_deg(pitch_joint);
+    data[5] = lib_rad_to_deg(s_command_state.data.pitch_tar_speed);
+    data[6] = (float)s_motor_state.current[MOTOR_PITCH];
+    data[7] = (float)s_motor_state.feedback[MOTOR_PITCH].current;
+    data[8] = s_motor_state.pitch_cur_speed;
     (void)drv_vofa_port_send(data);
 }
