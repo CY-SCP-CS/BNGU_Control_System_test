@@ -7,6 +7,12 @@
 
 #include <stdint.h>
 #include "drv_imu.h"
+//转弯状态控制
+typedef enum {
+    NAV_AUTO_TURN = 0,
+    NAV_AUTO_MOVE,
+    NAV_AUTO_FINISHED
+} navigation_auto_state_t;
 
 /**
  * @brief 绑定 IMU，初始化底盘、遥控接收及导航控制状态。
