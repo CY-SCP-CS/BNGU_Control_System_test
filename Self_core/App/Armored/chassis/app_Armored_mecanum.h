@@ -14,12 +14,34 @@ typedef struct {
     uint16_t feedback_id;
     int16_t send_current;
     float tar_omega_speed;
+    uint32_t feedback_rx_us;  // 最近一帧有效反馈的 TIM2 时间戳
+    uint8_t has_feedback;     // 是否已收到有效反馈
+    int16_t submitted_current; // 最近一次成功提交的电流指令原始值
+
 }M3508_wheel_drive;
+
+extern uint32_t sendcurrent_tx_us; // 四轮电流帧最近一次成功提交的 TIM2 时间戳
+extern uint8_t has_send_current;
+
+/** 最近一次成功提交的四轮电流指令所对应的功率估算。 */
+typedef struct {
+    float power_w;
+    uint32_t estimate_us; // 采集估算输入时的 TIM2 时间戳
+    uint8_t valid;        // 四个轮子均已收到转速反馈
+} armored_wheel_power_sample_t;
+
+extern armored_wheel_power_sample_t armored_submitted_wheel_power;
 
 /**
  * @brief 将麦轮电机初始化并且注册麦轮电机can回调
  */
 void mecnum_init(void);
+
+/**
+ * @brief 检查四个麦轮最近一次有效反馈是否都在 10 ms 内。
+ * @return 四轮均有反馈且未超时返回 1，否则返回 0。
+ */
+uint8_t mecanum_feedback_is_fresh(void);
 
 /**
  * @brief 执行一次世界坐标系麦轮底盘控制：坐标转换、逆运动学解算、PID 计算及 CAN2 电流发送。

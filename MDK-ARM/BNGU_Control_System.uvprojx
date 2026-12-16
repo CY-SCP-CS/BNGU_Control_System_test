@@ -628,6 +628,21 @@
           </Files>
         </Group>
         <Group>
+          <GroupName>Self_core\App\common\input</GroupName>
+          <Files>
+            <File>
+              <FileName>app_input.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\common\input\app_input.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_input.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\common\input\app_input.h</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
           <GroupName>Self_core\App\common\system</GroupName>
           <Files>
             <File>
@@ -868,6 +883,26 @@
               <FileType>1</FileType>
               <FilePath>..\Self_core\Drv\Drv_referee\drv_referee_port.c</FilePath>
             </File>
+            <File>
+              <FileName>drv_video_link.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_video_link.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_video_link.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_video_link.h</FilePath>
+            </File>
+            <File>
+              <FileName>drv_video_link_port.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_video_link_port.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_referee_crc16.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_referee_crc16.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -990,6 +1025,31 @@
               <FileName>app_Armored_ctrl.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\Armored\chassis\app_Armored_ctrl.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_keymap.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_keymap.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_keymap.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_keymap.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_cmd.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_cmd.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_super_cap.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_super_cap.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_super_cap.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_super_cap.h</FilePath>
             </File>
           </Files>
         </Group>
@@ -1711,6 +1771,21 @@
           </Files>
         </Group>
         <Group>
+          <GroupName>Self_core\App\common\input</GroupName>
+          <Files>
+            <File>
+              <FileName>app_input.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\common\input\app_input.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_input.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\common\input\app_input.h</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
           <GroupName>Self_core\App\common\system</GroupName>
           <Files>
             <File>
@@ -1951,6 +2026,26 @@
               <FileType>1</FileType>
               <FilePath>..\Self_core\Drv\Drv_referee\drv_referee_port.c</FilePath>
             </File>
+            <File>
+              <FileName>drv_video_link.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_video_link.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_video_link.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_video_link.h</FilePath>
+            </File>
+            <File>
+              <FileName>drv_video_link_port.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_video_link_port.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_referee_crc16.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_referee_crc16.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -2073,6 +2168,31 @@
               <FileName>app_Armored_ctrl.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\Armored\chassis\app_Armored_ctrl.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_keymap.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_keymap.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_keymap.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_keymap.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_cmd.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_cmd.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_super_cap.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_super_cap.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_super_cap.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_super_cap.h</FilePath>
             </File>
           </Files>
         </Group>
@@ -2863,6 +2983,21 @@
           </Files>
         </Group>
         <Group>
+          <GroupName>Self_core\App\common\input</GroupName>
+          <Files>
+            <File>
+              <FileName>app_input.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\common\input\app_input.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_input.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\common\input\app_input.h</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
           <GroupName>Self_core\App\common\system</GroupName>
           <Files>
             <File>
@@ -3103,6 +3238,26 @@
               <FileType>1</FileType>
               <FilePath>..\Self_core\Drv\Drv_referee\drv_referee_port.c</FilePath>
             </File>
+            <File>
+              <FileName>drv_video_link.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_video_link.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_video_link.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_video_link.h</FilePath>
+            </File>
+            <File>
+              <FileName>drv_video_link_port.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_video_link_port.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_referee_crc16.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_referee_crc16.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -3225,6 +3380,31 @@
               <FileName>app_Armored_ctrl.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\Armored\chassis\app_Armored_ctrl.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_keymap.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_keymap.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_keymap.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_keymap.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_cmd.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_cmd.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_super_cap.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_super_cap.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_super_cap.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_super_cap.h</FilePath>
             </File>
           </Files>
         </Group>
@@ -3946,6 +4126,21 @@
           </Files>
         </Group>
         <Group>
+          <GroupName>Self_core\App\common\input</GroupName>
+          <Files>
+            <File>
+              <FileName>app_input.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\common\input\app_input.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_input.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\common\input\app_input.h</FilePath>
+            </File>
+          </Files>
+        </Group>
+        <Group>
           <GroupName>Self_core\App\common\system</GroupName>
           <Files>
             <File>
@@ -4186,6 +4381,26 @@
               <FileType>1</FileType>
               <FilePath>..\Self_core\Drv\Drv_referee\drv_referee_port.c</FilePath>
             </File>
+            <File>
+              <FileName>drv_video_link.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_video_link.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_video_link.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_video_link.h</FilePath>
+            </File>
+            <File>
+              <FileName>drv_video_link_port.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_video_link_port.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_referee_crc16.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Drv\Drv_referee\drv_referee_crc16.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -4308,6 +4523,31 @@
               <FileName>app_Armored_ctrl.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\Armored\chassis\app_Armored_ctrl.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_keymap.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_keymap.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_keymap.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_keymap.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_cmd.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_cmd.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_super_cap.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_super_cap.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_super_cap.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\chassis\app_Armored_super_cap.h</FilePath>
             </File>
           </Files>
         </Group>
