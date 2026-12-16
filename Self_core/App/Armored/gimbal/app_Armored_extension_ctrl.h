@@ -18,6 +18,10 @@ typedef struct {
     float tar_omega_speed;         //rad/s
     int32_t position_count;        // 跨圈展开后的累计计数
     float   position_mm;     // 相对手动零点的滑块位移，伸出为正
+    uint8_t encoder_initialized;
 } app_extension_motor_t;
-
+void app_armored_extension_init(void);
+extern void app_armored_extension_1khz(int32_t target_count);
+extern app_extension_motor_t motor_left;
+extern app_extension_motor_t motor_right;
 #endif // BNGU_CONTROL_SYSTEM_APP_ARMORED_EXTENSION_CTRL_H
