@@ -58,3 +58,9 @@ cmake-build-*/
 /tests/
 /docs/
 MDK-ARM/BNGU_Control_System_Gimbal/
+
+# Vehicle-specific Keil outputs
+/MDK-ARM/SENTRY_Gimbal/
+/MDK-ARM/SENTRY_Chassis/
+/MDK-ARM/ARMORED_Chassis/
+/MDK-ARM/NAVIGATION_Chassis/

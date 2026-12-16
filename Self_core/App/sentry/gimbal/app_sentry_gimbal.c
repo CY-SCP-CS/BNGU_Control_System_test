@@ -816,9 +816,11 @@ static void imu_fusion(void)
 static inline uint8_t yaw_lq_config_valid(const app_sentry_yaw_lq_config_t *cfg)
 {
     if (!cfg->gains_ready) return 0U;
+    if (!isfinite(cfg->rate_feedforward) || cfg->rate_feedforward < 0.f || cfg->rate_feedforward > 1.f) return 0U;
     for (unsigned i = 0; i < 2; ++i) {
         if (!isfinite(cfg->integral_limit[i]) || cfg->integral_limit[i] <= 0.0f)
             return 0U;
+        if (!isfinite(cfg->integral_output_limit[i]) || cfg->integral_output_limit[i] < 0.f) return 0U;
         for (unsigned j = 0; j < 4; ++j)
             if (!isfinite(cfg->k_lqr[i][j])) return 0U;
         for (unsigned j = 0; j < 6; ++j)
@@ -887,6 +889,17 @@ static void yaw_lq_integrate(const app_sentry_yaw_lq_config_t *cfg,
     for (unsigned i = 0; i < 2; ++i)
         state->integral[i] = lib_clamp(state->integral[i] + 0.001f * (state->x[i]+correction[i]),
                                      -cfg->integral_limit[i], cfg->integral_limit[i]);
+    /* Bound the actual coupled integral contribution, not only its coordinates.
+     * Uniform scaling preserves direction and the existing state bounds. */
+    float scale=1.f;
+    for (unsigned i=0;i<2;++i) {
+        float contribution=fabsf(cfg->k_lqi[i][4]*state->integral[0]
+                              +cfg->k_lqi[i][5]*state->integral[1]);
+        float limit=cfg->integral_output_limit[i];
+        if (limit>0.f && contribution>limit) scale=fminf(scale,limit/contribution);
+    }
+    state->integral[0]*=scale;
+    state->integral[1]*=scale;
 }
 
 static void yaw_pid_control(void)
@@ -942,7 +955,7 @@ static void yaw_pid_control(void)
         s_yaw_lq.x[1] = small_yaw_cur_angle;
         /* IMU 位于小 yaw，平行竖直轴近似下减去小关节速度得到大 yaw 对地速度。 */
         s_yaw_lq.x[2] = s_pose.yaw_rate - small_yaw_filtered_speed
-                       - s_command_state.data.yaw_tar_speed;
+                       - s_yaw_lq_config.rate_feedforward*s_command_state.data.yaw_tar_speed;
         s_yaw_lq.x[3] = small_yaw_filtered_speed;
         if (!yaw_lq_feedback(&s_yaw_lq_config, &s_yaw_lq)) {
             s_motor_state.current[MOTOR_YAW_L] = 0;
@@ -979,8 +992,13 @@ static void yaw_pid_control(void)
 #endif
 
 #if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+#if SENTRY_YAW_ALGORITHM != SENTRY_YAW_ALGO_PID
+    float eso_small_rate=small_yaw_filtered_speed;
+#else
+    float eso_small_rate=lib_lpf_update(&s_yaw_small_rate_lpf,small_yaw_cur_speed,.001f);
+#endif
     float physical[4] = {yaw_cur_angle, small_yaw_cur_angle,
-        s_pose.yaw_rate-small_yaw_cur_speed, small_yaw_cur_speed};
+        s_pose.yaw_rate-eso_small_rate, eso_small_rate};
     uint8_t allow_eso = SENTRY_YAW_ESO_MODE == SENTRY_YAW_ESO_COMPENSATE
         && s_yaw_lq.active_algorithm != SENTRY_YAW_ALGO_PID && !s_yaw_lq.saturated;
     app_sentry_yaw_eso_update(&s_yaw_eso_config, &s_yaw_eso, physical,
@@ -1230,6 +1248,9 @@ static void gimbal_vofa_send(void)
 {
 #if !SENTRY_YAW_ID_ENABLE && !SENTRY_UART1_TX_TEST_ENABLE
 #if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    static uint8_t eso_log_divider;
+    if (++eso_log_divider<4U) return; /* 50Hz, same load as normal yaw telemetry. */
+    eso_log_divider=0U;
     float data[DRV_VOFA_CHANNEL_COUNT] = {
         s_yaw_eso.estimate[4], s_yaw_eso.estimate[5],
         s_yaw_eso.compensation[0], s_yaw_eso.compensation[1],

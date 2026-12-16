@@ -6,6 +6,7 @@
 #ifndef APP_SENTRY_GIMBAL_H
 #define APP_SENTRY_GIMBAL_H
 
+#include "project_cfg.h" /* Load feature switches before conditional type declarations. */
 #include "lib_typedef.h"
 #include "lib_pid.h"
 #include "lib_filter.h"
