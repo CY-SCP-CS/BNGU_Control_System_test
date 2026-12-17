@@ -17,7 +17,9 @@
 #include "drv_referee.h"
 #include "drv_vofa.h"
 #include "drv_mag_port.h"
+#if CURRENT_BOARD == BOARD_GIMBAL && CURRENT_ROBOT == ROBOT_HERO
 #include "Drv/Drv_servo/drv_servo_port.h"
+#endif
 
 #include "app_chassis_comm.h"
 #include "app_control.h"

@@ -146,8 +146,67 @@ static void test_release_with_lagging_feedback(void)
 #endif
 }
 
+static void test_rotation_deadband(void)
+{
+    const int16_t samples[] = {0, 121, -121, 136, -136, 200, -200, 201, -201, 6864, -8212};
+    for (unsigned i = 0; i < sizeof(samples) / sizeof(samples[0]); ++i) {
+        reset_state();
+        test_rx.speed.vx = 75;
+        test_rx.speed.vy = -20;
+        test_rx.speed.vz = samples[i];
+        app_sentry_chassis_ctrl();
+        float expected = abs(samples[i]) <= 200 ? 0.0f : samples[i] * 0.001f;
+        NEAR(s_motion_state.cmd_speed.vw_speed, expected, 0.00001f);
+        NEAR(s_motion_state.cmd_speed.vx_speed, 75, 0);
+        NEAR(s_motion_state.cmd_speed.vy_speed, -20, 0);
+    }
+    reset_state();
+    test_rx.speed.vz = 6864;
+    for (int i = 0; i < 400; ++i) app_sentry_chassis_ctrl();
+    test_rx.speed.vz = 121;
+    for (int i = 0; i < 11000; ++i) app_sentry_chassis_ctrl();
+    NEAR(s_motion_state.tar_speed.vw_speed, 0, 0);
+    NEAR(s_motion_state.planar_ramp.spin_bypass, 0, 0);
+    NEAR(s_motion_state.wheel_tar[0].drive_speed, 0, 0);
+    NEAR(s_motion_state.wheel_tar[1].drive_speed, 0, 0);
+}
+
+static void test_swerve_geometry(void)
+{
+    reset_state();
+    /* 460 mm 轴距：原地转动 4 rad/s 时，两侧切向线速度均为 920 mm/s。 */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        app_sentry_chassis_speed_t spin = {0.0f, 0.0f, sign * 4.0f};
+        inverse_kinematics(&spin);
+        for (int i = 0; i < 2; ++i) {
+            float speed = s_motion_state.wheel_tar[i].drive_speed;
+            float angle = s_motion_state.wheel_tar[i].steer_angle;
+            float vx = (i == 0 ? -1.0f : 1.0f) * sign * 920.0f / sqrtf(2.0f);
+            NEAR(speed * cosf(angle), vx, 0.01f);
+            NEAR(speed * sinf(angle), -vx, 0.01f);
+            s_motion_state.wheel_cur[i].steer_angle = angle;
+            float rpm = lib_motor_mm_s_to_rpm(speed, SENTRY_WHEEL_RADIUS, DRV_MOTOR_M3508_REDUCTION);
+            s_motor_state.feedback[s_drive_index[i]].speed = (int16_t)lroundf(rpm * s_drive_direction[i]);
+        }
+        forward_kinematics();
+        NEAR(s_motion_state.cur_speed.vw_speed, spin.vw_speed, 0.001f);
+        NEAR(s_motion_state.cur_speed.vx_speed, 0, 0.01f);
+        NEAR(s_motion_state.cur_speed.vy_speed, 0, 0.01f);
+    }
+    app_sentry_chassis_speed_t translation = {600.0f, 800.0f, 0.0f};
+    inverse_kinematics(&translation);
+    for (int i = 0; i < 2; ++i) {
+        float speed = s_motion_state.wheel_tar[i].drive_speed;
+        float angle = s_motion_state.wheel_tar[i].steer_angle;
+        NEAR(speed * cosf(angle), 600, 0.01f);
+        NEAR(speed * sinf(angle), 800, 0.01f);
+    }
+}
+
 int main(void)
 {
+    test_swerve_geometry();
+    test_rotation_deadband();
     test_speed_ramp();
     test_ramp_control_integration();
     test_release_with_lagging_feedback();
