@@ -55,7 +55,14 @@ cmake-build-*/
 # ─── 本地工具、测试与文档 ────────────────────────
 /tools/
 /test/
-/tests/
+/tests/*
+!/tests/chassis/
+/tests/chassis/*
+!/tests/chassis/test_can_timeout.c
+!/tests/chassis/stubs/
+/tests/chassis/stubs/*
+!/tests/chassis/stubs/bsp_tim.h
+!/tests/chassis/stubs/main.h
 /docs/
 MDK-ARM/BNGU_Control_System_Gimbal/
 

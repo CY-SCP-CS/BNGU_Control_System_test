@@ -23,6 +23,9 @@
 #include <math.h>
 #include <string.h>
 
+/* 0x111 的 vz 每计数 0.001 rad/s。所有来源共用 ±0.200 rad/s 回中死区。 */
+#define CHASSIS_OMEGA_DEADBAND_LSB 200
+
 volatile app_sentry_chassis_debug_t app_sentry_chassis_debug;
 
 static app_sentry_chassis_motor_state_t s_motor_state;
@@ -192,7 +195,7 @@ void app_sentry_chassis_ctrl(void)
             chassis_can1_tx();
         }
         /* TEMP_CHASSIS_VOFA_BEGIN 04_ESTOP_SEND */
-        chassis_vofa_debug_send();
+        chassis_vofa_debug_send(&comm_rx, is_emergency_stop);
         /* TEMP_CHASSIS_VOFA_END 04_ESTOP_SEND */
         chassis_debug_publish();
         return;
@@ -203,6 +206,10 @@ void app_sentry_chassis_ctrl(void)
         -SENTRY_CHASSIS_VX_TAR_SPEED_MAX, SENTRY_CHASSIS_VX_TAR_SPEED_MAX);
     s_motion_state.cmd_speed.vy_speed = lib_clamp((float)can_cmd.vy,
         -SENTRY_CHASSIS_VY_TAR_SPEED_MAX, SENTRY_CHASSIS_VY_TAR_SPEED_MAX);
+    /* 仅处理本周期副本，VOFA I3 仍然记录原始指令。 */
+    if (can_cmd.vz >= -CHASSIS_OMEGA_DEADBAND_LSB && can_cmd.vz <= CHASSIS_OMEGA_DEADBAND_LSB) {
+        can_cmd.vz = 0;
+    }
     s_motion_state.cmd_speed.vw_speed = lib_clamp(
         (float)can_cmd.vz * APP_CHASSIS_OMEGA_RAD_S_PER_LSB,
         -SENTRY_CHASSIS_VW_TAR_SPEED_MAX, SENTRY_CHASSIS_VW_TAR_SPEED_MAX);
@@ -262,7 +269,7 @@ void app_sentry_chassis_ctrl(void)
     s_chassis_state.cur_speed = s_motion_state.cur_speed;
     power_publish();
     /* TEMP_CHASSIS_VOFA_BEGIN 03_SEND */
-    chassis_vofa_debug_send();
+    chassis_vofa_debug_send(&comm_rx, is_emergency_stop);
     /* TEMP_CHASSIS_VOFA_END 03_SEND */
     chassis_debug_publish();
 }

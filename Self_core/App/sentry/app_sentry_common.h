@@ -11,8 +11,10 @@
 
 /* 底盘机械参数，长度单位 mm。 */
 #define SENTRY_WHEEL_RADIUS     55.0f  // 舵轮半径。
-#define SENTRY_WHEEL_HALF_TRACK 225.0f // 轮子在左右方向相对车体中心的距离。
-#define SENTRY_WHEEL_HALF_BASE  225.0f // 轮子在前后方向相对车体中心的距离。
+// 两舵轮转向轴中心实测间距约 460 mm，连线与车体 x 轴成 45°。
+#define SENTRY_WHEEL_DIAGONAL 460.0f
+#define SENTRY_WHEEL_HALF_TRACK (SENTRY_WHEEL_DIAGONAL * 0.35355339f) // 半对角线的 y 投影
+#define SENTRY_WHEEL_HALF_BASE  (SENTRY_WHEEL_DIAGONAL * 0.35355339f) // 半对角线的 x 投影
 
 /* 底盘目标上限。 */
 #define SENTRY_CHASSIS_VX_TAR_SPEED_MAX 3000.0f // x 方向最大速度，mm/s。

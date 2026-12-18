@@ -3,6 +3,33 @@
 #include "test_chassis_pr15.c"
 #undef main
 
+drv_imu_t app_chassis_imu;
+static unsigned imu_starts;
+static uint8_t imu_online = 1U;
+uint8_t drv_imu_port_async_start(void)
+{
+    ++imu_starts;
+    return 1U;
+}
+uint8_t drv_imu_port_snapshot_update(drv_imu_t *imu)
+{
+    (void)imu;
+    return imu_online;
+}
+uint8_t drv_imu_port_is_online(uint32_t timeout_ms)
+{
+    NEAR(timeout_ms, 5, 0);
+    return imu_online;
+}
+void drv_imu_data_convert(drv_imu_t *imu)
+{
+    imu->gyro.z = imu->gyro_raw.z * imu->gyro_lsb_to_radps;
+}
+void drv_imu_get_body_gyro(const drv_imu_t *imu, drv_imu_real_t *out)
+{
+    out->z = imu->gyro.z - imu->gyro_offset.z;
+}
+
 static unsigned debug_frame_count;
 static size_t debug_channel_count;
 static float debug_frame[DRV_VOFA_MAX_CHANNEL_COUNT];
@@ -71,5 +98,43 @@ int main(void)
     NEAR(debug_frame[13], 2, 0);
     for (int i = 0; i < 4; ++i) NEAR(s_motor_state.current[i], 0, 0);
     puts("PASS: power VOFA channels, 50 Hz, JustFloat framing, meter sequence, busy recovery and ESTOP");
+    chassis_vofa_mode = 3U;
+    NEAR(imu_starts, 0, 0);
+    app_chassis_imu.gyro_lsb_to_radps = 0.01f;
+    app_chassis_imu.gyro_offset.z = 0.25f;
+    test_rx.speed.vx = 0;
+    for (unsigned n = 0; n < MOTION_DEPTH + 4U; ++n) {
+        app_chassis_imu.gyro_raw.z = (int16_t)n - 500;
+        test_rx.speed.vx = (int16_t)n;
+        app_sentry_chassis_ctrl();
+    }
+    NEAR(debug_channel_count, 16, 0);
+    NEAR(debug_frame[15], (debug_frame[1] - 500) * 0.01f - 0.25f, 0.0001f);
+    imu_online = 0U;
+    NEAR(chassis_log_frozen, 0, 0);
+    test_rx.speed.vx = SENTRY_CHASSIS_ESTOP;
+    app_sentry_chassis_ctrl();
+    NEAR(chassis_log_frozen, 1, 0);
+    chassis_vofa_mode = 2U;
+    debug_tx_status = DRV_VOFA_ERR_BUSY;
+    for (int n = 0; n < 10; ++n) app_sentry_chassis_ctrl();
+    NEAR(chassis_log_remaining, MOTION_DEPTH, 0);
+    debug_tx_status = DRV_VOFA_OK;
+    for (unsigned n = 0; n < MOTION_DEPTH; ++n) {
+        for (int tick = 0; tick < 10; ++tick) app_sentry_chassis_ctrl();
+        NEAR(debug_frame[1], n + 4U, 0);
+        NEAR(debug_frame[15], ((float)n + 4 - 500) * 0.01f - 0.25f, 0.0001f);
+    }
+    NEAR(chassis_log_remaining, 0, 0);
+    NEAR(chassis_vofa_mode, 1, 0);
+    chassis_vofa_mode = 3U;
+    app_sentry_chassis_ctrl();
+    NEAR(chassis_log_frozen, 0, 0);
+    NEAR(s_motion_count, 0, 0);
+    for (int tick = 0; tick < 10; ++tick) app_sentry_chassis_ctrl();
+    NEAR(debug_frame[15], -99, 0);
+    NEAR(chassis_cmd_age_ms, 0, 0);
+    chassis_vofa_mode = 0U;
+    puts("PASS: motion ring wrap, stop freeze, busy retry, replay order and rearm");
     return chassis_regression_main();
 }
