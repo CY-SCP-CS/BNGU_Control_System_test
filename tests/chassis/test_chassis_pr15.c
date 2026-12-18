@@ -29,12 +29,13 @@ static void test_ramp(void){
  NEAR(r.x,a,.03f);
 #endif
  }
- for(int n=0;n<1000;++n)app_sentry_velocity_ramp_update(&r,0,0,.001f); NEAR(r.x,0,.03f);
+ int brake_steps=(int)ceilf(1000.f*a/SENTRY_CHASSIS_LINEAR_DECEL_MM_S2);
+ for(int n=0;n<brake_steps;++n)app_sentry_velocity_ramp_update(&r,0,0,.001f); NEAR(r.x,0,.03f);
  r.x=a; for(int n=0;n<1000;++n)app_sentry_velocity_ramp_update(&r,-a,0,.001f);
 #if SENTRY_CHASSIS_RAMP_ENABLE
- NEAR(r.x,-a*(1.f-a/SENTRY_CHASSIS_LINEAR_DECEL_MM_S2),.03f);
+ NEAR(r.x,brake_steps>1000 ? a-SENTRY_CHASSIS_LINEAR_DECEL_MM_S2 : -a*(1.f-a/SENTRY_CHASSIS_LINEAR_DECEL_MM_S2),.03f);
 #endif
- for(int n=0;n<1000;++n)app_sentry_velocity_ramp_update(&r,-a,0,.001f); NEAR(r.x,-a,.03f);
+ for(int n=0;n<brake_steps;++n)app_sentry_velocity_ramp_update(&r,-a,0,.001f); NEAR(r.x,-a,.03f);
  r=(app_sentry_velocity_ramp_t){0};for(int n=0;n<1000;++n)app_sentry_velocity_ramp_update(&r,a,a,.001f);
 #if SENTRY_CHASSIS_RAMP_ENABLE
  NEAR(r.x,a*.70710678f,.1f);NEAR(r.y,a*.70710678f,.1f);
