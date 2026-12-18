@@ -8,7 +8,7 @@ $includeDirs = @('tests/chassis/stubs', 'tests/stubs', 'Self_core/Bsp', 'Self_co
     'Self_core/Lib/Lib_filter', 'Self_core/Lib/Lib_pid',
     'Self_core/Drv/Drv_motor', 'Self_core/Drv/Drv_power_measure',
     'Self_core/Drv/Drv_referee', 'Self_core/Drv/Drv_super_cap')
-$ccArgs = @('-DSENTRY_CHASSIS_VOFA_DEBUG_ENABLE=0', '-std=c11', '-Wall', '-Werror', '-fcommon', '-mno-ms-bitfields')
+$ccArgs = @('-DSENTRY_HOST_NO_IMU=1', '-DSENTRY_CHASSIS_VOFA_DEBUG_ENABLE=0', '-std=c11', '-Wall', '-Werror', '-fcommon', '-mno-ms-bitfields')
 foreach ($dir in $includeDirs) { $ccArgs += '-I' + $dir }
 $sources = @('Self_core/Lib/Lib_math/lib_math.c',
     'Self_core/Lib/Lib_filter/lib_filter.c', 'Self_core/Lib/Lib_pid/lib_pid.c',

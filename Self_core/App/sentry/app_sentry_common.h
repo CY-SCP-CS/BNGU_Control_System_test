@@ -31,7 +31,11 @@
 #define SENTRY_CHASSIS_RAMP_ENABLE 1
 #endif
 #define SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 6000.0f // 平移加速度，mm/s^2。
+#if defined(CURRENT_BOARD) && defined(BOARD_GIMBAL) && CURRENT_BOARD == BOARD_GIMBAL
 #define SENTRY_CHASSIS_LINEAR_DECEL_MM_S2 12000.0f // 平移减速度，mm/s^2。
+#else
+#define SENTRY_CHASSIS_LINEAR_DECEL_MM_S2 5000.0f // 平移减速度，mm/s^2。
+#endif
 #define SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2 20.0f // 旋转加速度，rad/s^2。
 #define SENTRY_CHASSIS_ANGULAR_DECEL_RAD_S2 40.0f // 旋转减速度，rad/s^2。
 

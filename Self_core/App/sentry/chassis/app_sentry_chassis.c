@@ -73,6 +73,111 @@ static const app_sentry_chassis_config_t s_config = {
     .referee_timeout_ms = 1000U,
 };
 
+#ifndef SENTRY_HOST_NO_IMU
+#include "app_sentry_yaw_shadow.h"
+#include "drv_imu.h"
+extern drv_imu_t app_chassis_imu;
+#define MOTION_GYRO_INVALID (-99.0f)
+static float s_motion_gyro_z = MOTION_GYRO_INVALID;
+static yaw_shadow_t s_preview;
+static unsigned s_preview_phase;
+static float s_nominal_drive[2];
+static float s_yaw_applied;
+static drv_imu_real_t s_body_acc, s_body_rate;
+/* Watch override independent of telemetry. Zero disables yaw injection. */
+volatile uint32_t chassis_yaw_enable = 1U;
+
+/* Mode 9 logs: received vector phase rate follows body gyro Z. Advance
+ * in that command frame only; never feed the rotated vector into the ramp. */
+volatile uint32_t chassis_spin_lead_enable = 1U;
+static float s_spin_lead_rad;
+static void spin_lead_apply(app_sentry_chassis_speed_t *v, unsigned fresh)
+{
+    const float cap = LIB_PI / 12.0f;
+    const float slew = 0.003f; /* rad per 1 ms */
+    const float w = s_motion_gyro_z;
+    if (chassis_spin_lead_enable != 1U || !fresh ||
+        !s_motion_state.planar_ramp.spin_bypass ||
+        !isfinite(w) || fabsf(w) > 15.0f ||
+        (v->vx_speed == 0.0f && v->vy_speed == 0.0f)) {
+        s_spin_lead_rad = 0.0f;
+        return;
+    }
+    /* Fade with planned spin on coast-down, including direction reversal. */
+    float demand = 0.0f;
+    if (w*v->vw_speed > 0.0f && w*s_motion_state.cmd_speed.vw_speed > 0.0f) {
+        float active = fmaxf(0.0f, fabsf(v->vw_speed)-SENTRY_CHASSIS_SPIN_EXIT_RAD_S);
+        demand = copysignf(fminf(cap,0.030f*fminf(fabsf(w),active*2.0f)),w);
+    }
+    if (s_spin_lead_rad*w < 0.0f) s_spin_lead_rad = 0.0f;
+    s_spin_lead_rad += lib_clamp(demand-s_spin_lead_rad,-slew,slew);
+    if (s_spin_lead_rad == 0.0f) return;
+    float c = cosf(s_spin_lead_rad), s = sinf(s_spin_lead_rad);
+    float x = c*v->vx_speed - s*v->vy_speed;
+    float y = s*v->vx_speed + c*v->vy_speed;
+    /* Preserve direction even when a rotated component reaches its axis limit. */
+    float scale = fmaxf(1.0f, fmaxf(fabsf(x)/SENTRY_CHASSIS_VX_TAR_SPEED_MAX,
+                                    fabsf(y)/SENTRY_CHASSIS_VY_TAR_SPEED_MAX));
+    v->vx_speed = x/scale;
+    v->vy_speed = y/scale;
+}
+
+static void motion_gyro_sample(void)
+{
+    if (drv_imu_port_snapshot_update(&app_chassis_imu)) {
+        drv_imu_data_convert(&app_chassis_imu);
+        drv_imu_real_t gyro;
+        drv_imu_get_body_gyro(&app_chassis_imu, &gyro);
+        s_body_rate = gyro;
+        drv_imu_get_body_acc(&app_chassis_imu, &s_body_acc);
+        s_motion_gyro_z = isfinite(gyro.z) && fabsf(gyro.z) <= 15.0f ? gyro.z : MOTION_GYRO_INVALID;
+    }
+    if (!drv_imu_port_is_online(5U)) {
+        s_motion_gyro_z = MOTION_GYRO_INVALID;
+    }
+    (void)drv_imu_port_async_start();
+}
+
+/* Keep the original ramp state and flip decision intact. Only the two
+ * wheel targets get the bounded velocity correction, before wheel PID. */
+static void chassis_yaw_update(unsigned stopped, unsigned fresh)
+{
+
+    const app_sentry_chassis_speed_t *v = &s_motion_state.tar_speed;
+    app_sentry_swerve_wheel_t *t = s_motion_state.wheel_tar;
+    int blocked = stopped || s_motion_state.planar_ramp.spin_bypass ||
+        s_motion_state.cmd_speed.vw_speed != 0.0f || v->vw_speed != 0.0f ||
+        s_motion_gyro_z == MOTION_GYRO_INVALID;
+    for (int i=0;i<2;++i) s_nominal_drive[i] = stopped ? 0.0f : t[i].drive_speed;
+    float el = lib_get_shortest_path(t[0].steer_angle,s_motion_state.wheel_cur[0].steer_angle);
+    float er = lib_get_shortest_path(t[1].steer_angle,s_motion_state.wheel_cur[1].steer_angle);
+    if (blocked || v->vx_speed*v->vx_speed + v->vy_speed*v->vy_speed <= 14400.0f)
+        s_preview = (yaw_shadow_t){0};
+    if (++s_preview_phase >= 10U) {
+        s_preview_phase = 0;
+        s_preview = yaw_preview(s_preview.omega,v->vx_speed,v->vy_speed,s_motion_gyro_z,
+            s_nominal_drive[0],s_nominal_drive[1],el,er,blocked,SENTRY_WHEEL_HALF_TRACK,SENTRY_WHEEL_HALF_BASE);
+    }
+    if (blocked || !fresh || chassis_yaw_enable != 1U ||
+        fabsf(v->vx_speed)>SENTRY_CHASSIS_VX_TAR_SPEED_MAX ||
+        fabsf(v->vy_speed)>SENTRY_CHASSIS_VY_TAR_SPEED_MAX) {
+        s_yaw_applied = 0.0f;
+        return;
+    }
+    yaw_shadow_t correction = yaw_candidate(s_yaw_applied,v->vx_speed,v->vy_speed,
+        s_motion_gyro_z,t[0].drive_speed,t[1].drive_speed,el,er,0,
+        SENTRY_WHEEL_HALF_TRACK,SENTRY_WHEEL_HALF_BASE,1);
+    s_yaw_applied = correction.omega;
+    if (s_yaw_applied != 0.0f) {
+        for (int i=0;i<2;++i) {
+            t[i].drive_speed = correction.drive[i];
+            t[i].steer_angle = lib_rad_norm(t[i].steer_angle + correction.angle_delta[i]);
+        }
+    }
+}
+#else
+static void chassis_yaw_update(unsigned stopped, unsigned fresh) { (void)stopped; (void)fresh; }
+#endif
 /* TEMP_CHASSIS_VOFA_BEGIN 01_INCLUDE */
 #include "app_sentry_chassis_vofa_debug.h"
 /* TEMP_CHASSIS_VOFA_END 01_INCLUDE */
@@ -87,6 +192,27 @@ static const float s_steer_direction[2] = {
     SENTRY_STEER_L_DIRECTION, SENTRY_STEER_R_DIRECTION,
 };
 
+/* 仅在正常停车末段同步释放两轮积分。保留速度比例制动和本周期的误差更新。
+ * 1 kHz 下每周期最多释放 1 mm 的累积速度误差，当前 Ki 对应 40 个电流指令单位。 */
+static void drive_integral_release(uint32_t now, const uint32_t rx_ms[MOTOR_COUNT])
+{
+    if (s_motion_state.cmd_speed.vx_speed != 0.0f ||
+        s_motion_state.cmd_speed.vy_speed != 0.0f ||
+        s_motion_state.cmd_speed.vw_speed != 0.0f) return;
+
+    for (int i = 0; i < 2; ++i) {
+        uint8_t motor = s_drive_index[i];
+        if (!(s_model_motor_seen_snapshot & (1U << motor)) ||
+            now - rx_ms[motor] > 10U ||
+            s_motion_state.wheel_tar[i].drive_speed != 0.0f ||
+            fabsf(s_motion_state.wheel_cur[i].drive_speed) > 80.0f) return;
+    }
+    for (int i = 0; i < 2; ++i) {
+        lib_pid_t *pid = &s_control_state.drive[i];
+        pid->integral -= lib_clamp(pid->integral, -1.0f, 1.0f);
+    }
+}
+
 static void pid_init_all(void)
 {
 
@@ -96,9 +222,9 @@ static void pid_init_all(void)
                  0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
     lib_pid_init(&s_control_state.w, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-    lib_pid_init(&s_control_state.steer[0], 20000.0f, 20.0f, 10.0f, 0.0f, 0.0f,
+    lib_pid_init(&s_control_state.steer[0], 25000.0f, 20.0f, 10.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
-    lib_pid_init(&s_control_state.steer[1], 20000.0f, 20.0f, 10.0f, 0.0f, 0.0f,
+    lib_pid_init(&s_control_state.steer[1], 25000.0f, 20.0f, 10.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
     lib_pid_init(&s_control_state.drive[0], 20.0f, 40.0f, 0.0f, 1.0f, 0.0f,
                  DRV_MOTOR_M3508_CURRENT_MAX, 0.0f,
@@ -128,6 +254,56 @@ static void on_power_measure_feedback(uint32_t std_id, uint8_t *data, uint8_t le
 static void on_super_cap_feedback(uint32_t std_id, uint8_t *data, uint8_t len);
 /** 按裁判功率许可与急停状态周期发送超电控制帧。 */
 static void super_cap_update(uint8_t is_emergency_stop);
+/* Watch: edit both requests, then set apply=1. No deferred writes.
+ * status: 0 idle, 1 applied, 2 unsafe, 3 invalid. RAM only. */
+volatile float chassis_steer_zero_trim_l_deg, chassis_steer_zero_trim_r_deg;
+volatile uint32_t chassis_trim_apply, chassis_trim_ready, chassis_trim_status;
+volatile float chassis_trim_active_l_deg, chassis_trim_active_r_deg;
+/* Trial: signed left-minus-right feedback correction, split symmetrically. */
+#define STEER_BOOT_RELATIVE_TRIM_DEG (-3.70f)
+static float s_trim_rad[2];
+static volatile uint32_t s_motor_rx_ms[MOTOR_COUNT];
+static uint16_t s_trim_quiet_ticks;
+
+static void steering_trim_update(uint8_t explicit_stop, const uint32_t rx_ms[MOTOR_COUNT])
+{
+    uint8_t quiet = 0U;
+    if (explicit_stop && s_model_motor_seen_snapshot == ((1U << MOTOR_COUNT) - 1U)) {
+        quiet = 1U;
+        uint32_t now = bsp_tim_get_tick_ms();
+        for (unsigned i = 0; i < MOTOR_COUNT; ++i) {
+            int rpm = s_motor_state.feedback[i].speed;
+            int limit = i < M_STEER_L ? 15 : 1;
+            if (now - rx_ms[i] > 10U || rpm < -limit || rpm > limit) {
+                quiet = 0U;
+                break;
+            }
+        }
+    }
+    if (quiet) {
+        if (s_trim_quiet_ticks < 300U) ++s_trim_quiet_ticks;
+    } else {
+        s_trim_quiet_ticks = 0U;
+    }
+    chassis_trim_ready = (s_trim_quiet_ticks == 300U);
+    uint32_t request = chassis_trim_apply;
+    if (!request) return;
+    float l = chassis_steer_zero_trim_l_deg, r = chassis_steer_zero_trim_r_deg;
+    if (s_trim_quiet_ticks != 300U) {
+        chassis_trim_status = 2U;
+    } else if (request != 1U || !isfinite(l) || !isfinite(r) ||
+               fabsf(l) > 2.0f || fabsf(r) > 2.0f) {
+        chassis_trim_status = 3U;
+    } else {
+        s_trim_rad[0] = l * (LIB_PI / 180.0f);
+        s_trim_rad[1] = r * (LIB_PI / 180.0f);
+        chassis_trim_active_l_deg = l;
+        chassis_trim_active_r_deg = r;
+        chassis_trim_status = 1U;
+    }
+    chassis_trim_apply = 0U;
+}
+
 void app_sentry_chassis_init(void)
 {
     memset(&s_motion_state.cmd_speed, 0, sizeof(s_motion_state.cmd_speed));
@@ -137,11 +313,27 @@ void app_sentry_chassis_init(void)
     lib_lpf_init(&s_motion_state.omega_tx_lpf, s_config.omega_cutoff_hz);
     pid_init_all();
     s_model_motor_seen_mask = s_model_motor_seen_snapshot = 0U;
+    s_trim_quiet_ticks = 0U;
+    chassis_trim_ready = chassis_trim_status = chassis_trim_apply = 0U;
+    const float half_trim = 0.5f * STEER_BOOT_RELATIVE_TRIM_DEG;
+    s_trim_rad[0] = half_trim * (LIB_PI / 180.0f);
+    s_trim_rad[1] = -s_trim_rad[0];
+    chassis_trim_active_l_deg = half_trim;
+    chassis_trim_active_r_deg = -half_trim;
+    chassis_steer_zero_trim_l_deg = half_trim;
+    chassis_steer_zero_trim_r_deg = -half_trim;
     s_model_meter_seen = s_model_meter_seen_snapshot = 0U;
     memset(&s_power_state.model, 0, sizeof(s_power_state.model));
     s_can1_tx_divider = 0U;
     /* TEMP_CHASSIS_VOFA_BEGIN 02_INIT */
     chassis_vofa_debug_reset();
+#ifndef SENTRY_HOST_NO_IMU
+    s_spin_lead_rad = 0.0f;
+    s_preview = (yaw_shadow_t){0};
+    s_preview_phase = 0U;
+    s_motion_gyro_z = MOTION_GYRO_INVALID;
+    s_yaw_applied = 0.0f;
+#endif
     /* TEMP_CHASSIS_VOFA_END 02_INIT */
     drv_super_cap_init(&s_super_cap);
     memset(&s_super_cap_control, 0, sizeof(s_super_cap_control));
@@ -169,6 +361,8 @@ void app_sentry_chassis_ctrl(void)
     __disable_irq();
     memcpy(s_motor_state.feedback, s_motor_state.rx, sizeof(s_motor_state.feedback));
     s_model_motor_seen_snapshot = s_model_motor_seen_mask;
+    uint32_t rx_ms[MOTOR_COUNT];
+    for (unsigned i = 0; i < MOTOR_COUNT; ++i) rx_ms[i] = s_motor_rx_ms[i];
     __set_PRIMASK(irq_state);
 
     (void)app_chassis_comm_read_rx(&comm_rx);
@@ -178,6 +372,8 @@ void app_sentry_chassis_ctrl(void)
         || (uint32_t)(bsp_tim_get_tick_ms() - comm_rx.speed_rx_tick_ms)
             >= s_config.command_timeout_ms
         || can_cmd.vx == SENTRY_CHASSIS_ESTOP;
+    steering_trim_update(comm_rx.speed_is_valid && can_cmd.vx == SENTRY_CHASSIS_ESTOP
+        && (uint32_t)(bsp_tim_get_tick_ms() - comm_rx.speed_rx_tick_ms) < s_config.command_timeout_ms, rx_ms);
     super_cap_update(is_emergency_stop);
     power_update();
 
@@ -194,6 +390,11 @@ void app_sentry_chassis_ctrl(void)
         if (is_can1_tx_due) {
             chassis_can1_tx();
         }
+#ifndef SENTRY_HOST_NO_IMU
+        s_spin_lead_rad = 0.0f;
+        motion_gyro_sample();
+#endif
+        chassis_yaw_update(1U,0U);
         /* TEMP_CHASSIS_VOFA_BEGIN 04_ESTOP_SEND */
         chassis_vofa_debug_send(&comm_rx, is_emergency_stop);
         /* TEMP_CHASSIS_VOFA_END 04_ESTOP_SEND */
@@ -215,11 +416,11 @@ void app_sentry_chassis_ctrl(void)
         -SENTRY_CHASSIS_VW_TAR_SPEED_MAX, SENTRY_CHASSIS_VW_TAR_SPEED_MAX);
     /* 根据转向编码器和驱动转速更新两个舵轮当前状态。 */
     s_motion_state.wheel_cur[0].steer_angle = lib_rad_norm(
-        SENTRY_SWERVE_L_CAL_ANGLE + SENTRY_STEER_L_DIRECTION
+        SENTRY_SWERVE_L_CAL_ANGLE + s_trim_rad[0] + SENTRY_STEER_L_DIRECTION
         * lib_enc13_relative_rad(s_motor_state.feedback[M_STEER_L].angle,
                                  SENTRY_SWERVE_0_OFFSET));
     s_motion_state.wheel_cur[1].steer_angle = lib_rad_norm(
-        SENTRY_SWERVE_R_CAL_ANGLE + SENTRY_STEER_R_DIRECTION
+        SENTRY_SWERVE_R_CAL_ANGLE + s_trim_rad[1] + SENTRY_STEER_R_DIRECTION
         * lib_enc13_relative_rad(s_motor_state.feedback[M_STEER_R].angle,
                                  SENTRY_SWERVE_1_OFFSET));
     s_motion_state.wheel_cur[0].drive_speed = -lib_motor_rpm_to_mm_s(
@@ -252,10 +453,22 @@ void app_sentry_chassis_ctrl(void)
             0.0f, 1.0f);
     }
     chassis_ramp_update(0.001f);
-    inverse_kinematics(&s_motion_state.tar_speed);
+
+    uint32_t now = bsp_tim_get_tick_ms();
+    unsigned fresh = s_model_motor_seen_snapshot == ((1U << MOTOR_COUNT)-1U);
+    for (unsigned i=0; i<MOTOR_COUNT; ++i)
+        if (now-rx_ms[i] > 10U) fresh = 0U;
+    app_sentry_chassis_speed_t wheel_input = s_motion_state.tar_speed;
+#ifndef SENTRY_HOST_NO_IMU
+    motion_gyro_sample();
+    spin_lead_apply(&wheel_input, fresh);
+#endif
+    inverse_kinematics(&wheel_input);
+    chassis_yaw_update(0U,fresh);
     (void)lib_lpf_update(&s_motion_state.omega_tx_lpf,
                          s_motion_state.cur_speed.vw_speed, 0.001f);
     chassis_pid();
+    drive_integral_release(now, rx_ms);
     wheel_control();
     power_apply_limit();
 
@@ -268,6 +481,7 @@ void app_sentry_chassis_ctrl(void)
            sizeof(s_motion_state.wheel_cur));
     s_chassis_state.cur_speed = s_motion_state.cur_speed;
     power_publish();
+
     /* TEMP_CHASSIS_VOFA_BEGIN 03_SEND */
     chassis_vofa_debug_send(&comm_rx, is_emergency_stop);
     /* TEMP_CHASSIS_VOFA_END 03_SEND */
@@ -290,6 +504,7 @@ static void on_motor_feedback(uint32_t std_id, uint8_t *data,
     if (motor_index >= 0 && motor_index < MOTOR_COUNT) {
         drv_motor_data_t decoded = {0};
         drv_motor_solve_dji(data, &decoded);
+        s_motor_rx_ms[motor_index] = bsp_tim_get_tick_ms();
         s_motor_state.rx[motor_index].angle = decoded.angle;
         s_motor_state.rx[motor_index].speed = decoded.speed;
         s_motor_state.rx[motor_index].current = decoded.current;
@@ -380,6 +595,25 @@ static void chassis_reset(void)
     pid_init_all();
 }
 
+#if SENTRY_CHASSIS_RAMP_ENABLE
+/* 仅用于底盘同向平移减速及松杆。用规划向量与两舵轮连线的锐角，正反向共用曲线。
+ * 试验值按 0..90 度每 15 度插值，单位 mm/s^2。与 VOFA、IMU 无关。 */
+static float release_decel(float x, float y)
+{
+    static const float limits[] = {
+        SENTRY_CHASSIS_LINEAR_DECEL_MM_S2, 4500.0f, 4000.0f, 3500.0f,
+        3200.0f, 3600.0f, SENTRY_CHASSIS_LINEAR_DECEL_MM_S2
+    };
+    float cross = y*SENTRY_WHEEL_HALF_BASE - x*SENTRY_WHEEL_HALF_TRACK;
+    float dot = x*SENTRY_WHEEL_HALF_BASE + y*SENTRY_WHEEL_HALF_TRACK;
+    float bin = atan2f(fabsf(cross), fabsf(dot)) * (12.0f / LIB_PI);
+    if (!(bin >= 0.0f && bin < 6.0f)) return SENTRY_CHASSIS_LINEAR_DECEL_MM_S2;
+    unsigned i = (unsigned)bin;
+    return fminf(SENTRY_CHASSIS_LINEAR_DECEL_MM_S2,
+                 limits[i] + (bin - (float)i) * (limits[i+1] - limits[i]));
+}
+#endif
+
 static void chassis_ramp_update(float dt)
 {
 #if SENTRY_CHASSIS_RAMP_ENABLE
@@ -388,9 +622,34 @@ static void chassis_ramp_update(float dt)
      */
     s_motion_state.planar_ramp.x=s_motion_state.tar_speed.vx_speed;
     s_motion_state.planar_ramp.y=s_motion_state.tar_speed.vy_speed;
-    app_sentry_velocity_ramp_update_for_motion(&s_motion_state.planar_ramp,
-        s_motion_state.cmd_speed.vx_speed, s_motion_state.cmd_speed.vy_speed,
-        s_motion_state.cmd_speed.vw_speed, dt);
+    app_sentry_velocity_ramp_t *ramp = &s_motion_state.planar_ramp;
+    /* 云台逐步回中时，第一帧低于当前规划速度的同向指令即按夹角减速。
+     * 按二维增量限幅，不能按比例缩放旧速度，否则会忽略新指令的方向。 */
+    const float x = s_motion_state.cmd_speed.vx_speed;
+    const float y = s_motion_state.cmd_speed.vy_speed;
+    const float cmd_sq = x*x + y*y;
+    const float planned_sq = ramp->x*ramp->x + ramp->y*ramp->y;
+    const int slowing = cmd_sq < planned_sq &&
+        (cmd_sq == 0.0f || x*ramp->x + y*ramp->y > 0.0f);
+    if (slowing && s_motion_state.cmd_speed.vw_speed == 0.0f &&
+        s_motion_state.tar_speed.vw_speed == 0.0f &&
+        ramp->rotation_speed == 0.0f && !ramp->spin_bypass) {
+        float dx = x - ramp->x, dy = y - ramp->y;
+        float distance = sqrtf(dx*dx + dy*dy);
+        float step = release_decel(ramp->x, ramp->y) * dt;
+        if (distance > step) {
+            float fraction = step / distance;
+            ramp->x += dx * fraction;
+            ramp->y += dy * fraction;
+        } else {
+            ramp->x = x;
+            ramp->y = y;
+        }
+    } else {
+        app_sentry_velocity_ramp_update_for_motion(ramp,
+            s_motion_state.cmd_speed.vx_speed, s_motion_state.cmd_speed.vy_speed,
+            s_motion_state.cmd_speed.vw_speed, dt);
+    }
     s_motion_state.tar_speed.vx_speed = s_motion_state.planar_ramp.x;
     s_motion_state.tar_speed.vy_speed = s_motion_state.planar_ramp.y;
     float dw = s_motion_state.cmd_speed.vw_speed - s_motion_state.tar_speed.vw_speed;
