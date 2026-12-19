@@ -64,7 +64,7 @@ static void test_shadow_isolation(void)
         app_chassis_imu.gyro_offset.z = 0;
         for (int n=0; n<600; ++n) {
             test_rx.speed.vx = n<240 ? 600 : n<500 ? -600 : SENTRY_CHASSIS_ESTOP;
-            test_rx.speed.vz = n>=450 ? 1000 : 0;
+            test_rx.speed.vz = n>=490 ? 1000 : 0;
             imu_online = n<400 || n>=430;
             app_chassis_imu.gyro_raw.z = p ? (n<240 ? 60 : -60) : 0;
             app_sentry_chassis_ctrl();
@@ -77,8 +77,14 @@ static void test_shadow_isolation(void)
                 NEAR(debug_frame[5]>0 && debug_frame[6]<0,1,0);
                 NEAR(debug_frame[7]<2.87f,1,0);
             }
-            if (p && n==399) NEAR(debug_frame[4]>0,1,0);
-            if ((n>=400 && n<430) || n>=450) NEAR(s_preview.omega,0,0);
+#if SENTRY_CHASSIS_RAMP_ENABLE
+            if (p && n==399) NEAR(debug_frame[4],0,0); /* 40 mm/s, below yaw cutoff */
+#endif
+            if (p && n==479) {
+                NEAR(s_motion_state.tar_speed.vx_speed< -120.0f,1,0);
+                NEAR(debug_frame[4]>0,1,0);
+            }
+            if ((n>=400 && n<430) || n>=490) NEAR(s_preview.omega,0,0);
         }
     }
     for (int deg=-180; deg<180; ++deg) {
@@ -205,6 +211,12 @@ static void test_live_feedback(void)
     app_chassis_imu.acc.x=0.5f;
     test_rx.speed.vx=1000;
     for (int n=0;n<250;++n) app_sentry_chassis_ctrl();
+#if SENTRY_CHASSIS_RAMP_ENABLE
+    NEAR(s_motion_state.tar_speed.vx_speed,750.0f,.001f);
+    NEAR(debug_frame[4],-0.03f*750.0f/hypotf(SENTRY_WHEEL_HALF_BASE,SENTRY_WHEEL_HALF_TRACK),.0001f);
+    for (int n=250;n<350;++n) app_sentry_chassis_ctrl();
+#endif
+    NEAR(s_motion_state.tar_speed.vx_speed,1000.0f,.001f);
     NEAR(debug_channel_count,10,0);
     NEAR(debug_frame[3],1,.001f);
     NEAR(debug_frame[4],-.10f,.0001f);
@@ -255,6 +267,204 @@ static void test_live_feedback(void)
     puts("PASS: live yaw sign, enable, slew, caps, stale feedback, offline, spin and stop");
 }
 
+static void test_imu_reversal(void)
+{
+#if SENTRY_CHASSIS_RAMP_ENABLE
+    memset(&test_rx,0,sizeof(test_rx));
+    app_sentry_chassis_init();
+    chassis_reversal_boost_enable=1;
+    chassis_vofa_mode=9;
+    test_rx.speed.vx=-2500;
+    s_motion_state.tar_speed.vx_speed=2500;
+    imu_online=1;
+    s_model_motor_seen_mask=15U;
+    for (unsigned i=0;i<4;++i) s_motor_rx_ms[i]=test_comm_ms;
+    app_chassis_imu.gyro_lsb_to_radps=.001f;
+    app_chassis_imu.gyro_offset.z=0;
+    app_chassis_imu.gyro_raw.z=0;
+    app_sentry_chassis_ctrl();
+    NEAR(s_motion_state.tar_speed.vx_speed,2496.5f,.001f);
+    for (int i=1;i<=30;++i) {
+        app_sentry_chassis_ctrl();
+        NEAR(s_reversal_boost,.005f*i,.00001f);
+    }
+    float before=s_motion_state.tar_speed.vx_speed;
+    app_sentry_chassis_ctrl();
+    NEAR(before-s_motion_state.tar_speed.vx_speed,4.025f,.001f);
+    for(int sign=-1;sign<=1;sign+=2) {
+        app_chassis_imu.gyro_raw.z=325*sign;
+        app_sentry_chassis_ctrl();
+        NEAR(s_reversal_boost,.075f,.00001f);
+    }
+    app_chassis_imu.gyro_raw.z=-500;
+    before=s_motion_state.tar_speed.vx_speed;
+    app_sentry_chassis_ctrl();
+    NEAR(s_reversal_boost,0,0);
+    NEAR(before-s_motion_state.tar_speed.vx_speed,3.5f,.001f);
+    app_chassis_imu.gyro_raw.z=0;
+    app_sentry_chassis_ctrl();
+    NEAR(s_reversal_boost,.005f,.00001f);
+    imu_online=0;
+    app_sentry_chassis_ctrl();
+    NEAR(s_reversal_boost,0,0);
+    imu_online=1;
+    app_sentry_chassis_ctrl();
+    s_motor_rx_ms[0]=test_comm_ms-11U;
+    app_sentry_chassis_ctrl();
+    NEAR(s_reversal_boost,0,0);
+    s_motor_rx_ms[0]=test_comm_ms;
+    app_sentry_chassis_ctrl();
+    reversal_boost_update(NAN,1);
+    NEAR(s_reversal_boost,0,0);
+    app_sentry_chassis_ctrl();
+    chassis_reversal_boost_enable=0;
+    app_sentry_chassis_ctrl();
+    NEAR(s_reversal_boost,0,0);
+    chassis_reversal_boost_enable=1;
+    s_motion_state.tar_speed=(app_sentry_chassis_speed_t){1000,1000,0};
+    test_rx.speed.vy=-2500;
+    app_sentry_chassis_ctrl();
+    NEAR(hypotf(1000-s_motion_state.tar_speed.vx_speed,1000-s_motion_state.tar_speed.vy_speed),5,.001f);
+    s_motion_state.tar_speed=(app_sentry_chassis_speed_t){1000,0,0};
+    s_motion_state.cmd_speed=(app_sentry_chassis_speed_t){0};
+    chassis_ramp_update(.001f);
+    NEAR(s_reversal_boost,0,0);
+    NEAR(s_motion_state.tar_speed.vx_speed,996.5f,.001f);
+    test_rx.speed.vy=0;
+    for(int i=0;i<5;++i) app_sentry_chassis_ctrl();
+    NEAR(s_reversal_boost>0,1,0);
+    s_motion_state.tar_speed.vx_speed=1;
+    app_sentry_chassis_ctrl();
+    NEAR(s_motion_state.tar_speed.vx_speed,0,0);
+    NEAR(s_reversal_boost,0,0);
+    app_sentry_chassis_ctrl();
+    NEAR(s_motion_state.tar_speed.vx_speed,-3,.001f);
+    test_rx.speed.vx=2500;
+    s_motion_state.tar_speed.vx_speed=-1500;
+    for(int i=0;i<5;++i) app_sentry_chassis_ctrl();
+    NEAR(s_reversal_boost>0,1,0);
+    test_rx.speed.vz=1500;
+    app_sentry_chassis_ctrl();
+    NEAR(s_reversal_boost,0,0);
+    test_rx.speed.vx=SENTRY_CHASSIS_ESTOP;
+    s_reversal_boost=.15f;
+    app_sentry_chassis_ctrl();
+    NEAR(s_reversal_boost,0,0);
+    puts("PASS: adaptive IMU reversal, rate taper, cap, stale, release, spin, zero and stop");
+#endif
+}
+#if SENTRY_CHASSIS_RAMP_ENABLE
+static void guard_ticks(int count, float rate)
+{
+    s_motion_gyro_z = rate;
+    for (int i = 0; i < count; ++i) chassis_ramp_update(.001f);
+}
+
+static void test_spin_guard(void)
+{
+    app_sentry_chassis_speed_t *cmd = &s_motion_state.cmd_speed;
+    app_sentry_chassis_speed_t *tar = &s_motion_state.tar_speed;
+    for (int sign = -1; sign <= 1; sign += 2) {
+        app_sentry_chassis_init();
+        chassis_reset();
+        cmd->vx_speed = 3000;
+        tar->vx_speed = 2500;
+        guard_ticks(1, sign * 1.0f);
+        NEAR(chassis_spin_guard_state, 1, 0);
+        NEAR(tar->vx_speed, 2496.5f, .001f);
+        guard_ticks(29, sign * 3.0f);
+        NEAR(chassis_spin_guard_state, 1, 0);
+        guard_ticks(1, MOTION_GYRO_INVALID);
+        guard_ticks(29, sign * 2.5f);
+        NEAR(chassis_spin_guard_state, 1, 0);
+        guard_ticks(1, sign * 2.5f);
+        NEAR(chassis_spin_guard_state, 2, 0);
+        for (int n = 0; n < 800; ++n) {
+            float before = tar->vx_speed;
+            cmd->vx_speed = n % 2 ? -3000 : 0;
+            cmd->vy_speed = n % 2 ? 0 : 3000;
+            guard_ticks(1, sign * 4.0f);
+            NEAR(tar->vx_speed <= before && before - tar->vx_speed <= 3.501f, 1, 0);
+            NEAR(tar->vy_speed, 0, 0);
+        }
+        NEAR(tar->vx_speed, 0, 0);
+        guard_ticks(150, 0);
+        NEAR(chassis_spin_guard_state, 2, 0);
+        cmd->vw_speed = 5;
+        guard_ticks(150, 0);
+        NEAR(tar->vw_speed, 0, 0);
+        NEAR(tar->vx_speed, 0, 0);
+        *cmd = (app_sentry_chassis_speed_t){0};
+        guard_ticks(150, MOTION_GYRO_INVALID);
+        guard_ticks(99, .29f);
+        guard_ticks(1, .30f);
+        guard_ticks(99, .29f);
+        NEAR(chassis_spin_guard_state, 2, 0);
+        guard_ticks(1, 0);
+        NEAR(chassis_spin_guard_state, 0, 0);
+        cmd->vy_speed = 3000;
+        guard_ticks(1, 0);
+        NEAR(tar->vy_speed > 0 && tar->vy_speed <= 5.01f, 1, 0);
+    }
+    chassis_reset();
+    cmd->vx_speed = 3000;
+    guard_ticks(350, NAN);
+    NEAR(chassis_spin_guard_state, 0, 0);
+    guard_ticks(299, 1.5f);
+    NEAR(chassis_spin_guard_state, 1, 0);
+    guard_ticks(1, 1.5f);
+    NEAR(chassis_spin_guard_state, 2, 0);
+    chassis_reset();
+    NEAR(chassis_spin_guard_state, 2, 0);
+    guard_ticks(100, 0);
+    NEAR(chassis_spin_guard_state, 0, 0);
+    cmd->vx_speed = 3000;
+    cmd->vw_speed = 4;
+    guard_ticks(600, 4);
+    NEAR(chassis_spin_guard_state, 0, 0);
+    NEAR(tar->vw_speed, 4, .001f);
+    cmd->vw_speed = 0;
+    for (int i = 0; i < 1000 && s_motion_state.planar_ramp.rotation_speed != 0; ++i)
+        guard_ticks(1, 4);
+    NEAR(s_motion_state.planar_ramp.rotation_speed, 0, 0);
+    guard_ticks(150, 3);
+    NEAR(chassis_spin_guard_state, 0, 0);
+    guard_ticks(30, 3);
+    NEAR(chassis_spin_guard_state, 2, 0);
+    chassis_spin_guard_enable = 0;
+    guard_ticks(400, 3);
+    NEAR(chassis_spin_guard_state, 0, 0);
+    chassis_spin_guard_enable = 1;
+    memset(&test_rx, 0, sizeof(test_rx));
+    test_rx.speed.vx = 2000;
+    imu_online = 1;
+    app_chassis_imu.gyro_lsb_to_radps = .001f;
+    app_chassis_imu.gyro_raw.z = -3000;
+    app_chassis_imu.gyro_offset.z = 0;
+    for (int i = 0; i < 30; ++i) app_sentry_chassis_ctrl();
+    NEAR(chassis_spin_guard_state, 2, 0);
+    imu_online = 0;
+    test_rx.speed.vx = SENTRY_CHASSIS_ESTOP;
+    app_sentry_chassis_ctrl();
+    NEAR(chassis_spin_guard_state, 2, 0);
+    for (int i = 0; i < 4; ++i) NEAR(s_motor_state.current[i], 0, 0);
+    test_rx.speed.vx = 2500;
+    test_rx.speed.vz = 3000;
+    for (int i = 0; i < 120; ++i) app_sentry_chassis_ctrl();
+    NEAR(chassis_spin_guard_state, 2, 0);
+    NEAR(tar->vx_speed, 0, 0);
+    NEAR(tar->vw_speed, 0, 0);
+    for (int i = 0; i < 2; ++i) NEAR(s_motion_state.wheel_tar[i].drive_speed, 0, 0);
+    test_rx.speed.vx = test_rx.speed.vz = 0;
+    for (int i = 0; i < 120; ++i) app_sentry_chassis_ctrl();
+    NEAR(chassis_spin_guard_state, 2, 0);
+    app_chassis_imu.gyro_raw.z = 0;
+    imu_online = 1;
+    for (int i = 0; i < 100; ++i) app_sentry_chassis_ctrl();
+    NEAR(chassis_spin_guard_state, 0, 0);
+    puts("PASS: IMU spin guard thresholds, braking, neutral, IMU loss, spin coast and ESTOP");
+}
+#endif
 int main(void)
 {
     static const uint32_t motor_id[] = {0x201U, 0x202U, 0x205U, 0x206U};
@@ -467,5 +677,9 @@ int main(void)
     test_spin_lead();
     test_live_feedback();
     test_shadow_isolation();
+    test_imu_reversal();
+#if SENTRY_CHASSIS_RAMP_ENABLE
+    test_spin_guard();
+#endif
     return chassis_regression_main();
 }
