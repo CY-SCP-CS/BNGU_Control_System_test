@@ -86,7 +86,7 @@ static void test_release_angles(void)
     chassis_ramp_update(.001f);
     NEAR(s_motion_state.tar_speed.vx_speed,995,0);
     NEAR(s_motion_state.tar_speed.vy_speed,1,0);
-    /* A lateral turn, reversal and rotation coast-down retain the original step. */
+    /* Only a large reverse command switches to adaptive braking here. */
     s_motion_state.tar_speed=(app_sentry_chassis_speed_t){1000,0,0};
     s_motion_state.cmd_speed=(app_sentry_chassis_speed_t){0,500,0};
     chassis_ramp_update(.001f);
@@ -94,11 +94,11 @@ static void test_release_angles(void)
     s_motion_state.tar_speed=(app_sentry_chassis_speed_t){1000,0,0};
     s_motion_state.cmd_speed=(app_sentry_chassis_speed_t){-200,0,0};
     chassis_ramp_update(.001f);
-    NEAR(s_motion_state.tar_speed.vx_speed,995,.001f);
+    NEAR(s_motion_state.tar_speed.vx_speed,996.5f,.001f);
     s_motion_state.cmd_speed.vx_speed=0;
     s_motion_state.tar_speed.vw_speed=.1f;
     chassis_ramp_update(.001f);
-    NEAR(s_motion_state.tar_speed.vx_speed,990,.001f);
+    NEAR(s_motion_state.tar_speed.vx_speed,991.5f,.001f);
     s_motion_state.cmd_speed.vw_speed=2;
     chassis_ramp_update(.001f);
     NEAR(s_motion_state.tar_speed.vx_speed,0,0);
@@ -106,21 +106,185 @@ static void test_release_angles(void)
 #endif
 }
 
+static void test_turn_limit(void)
+{
+#if SENTRY_CHASSIS_RAMP_ENABLE
+    const float dt=.001f;
+    reset_state();
+    NEAR(chassis_turn_limit_enable,1,0);
+    for(int deg=0;deg<=135;++deg) {
+        float angle=deg*LIB_PI/180;
+        s_turn_cap_mm_s=0;
+        float scale=turn_target_scale(3000*3000,2400*2400,3000*2400*cosf(angle),dt);
+        NEAR(scale>=.6666f && scale<=1,1,0);
+        if(deg<=15) NEAR(scale,1,.001f);
+        if(deg>=30) NEAR(scale,2.f/3,.001f);
+    }
+    reset_state();
+    NEAR(turn_target_scale(3000*3000,1000*1000,0,dt),1,0);
+    NEAR(turn_target_scale(1800*1800,2500*2500,0,dt),1,0);
+    NEAR(turn_target_scale(3000*3000,2500*2500,0,dt),2.f/3,.0001f);
+    NEAR(turn_target_scale(3000*3000,2500*2500,7500000,dt),2001.5f/3000,.0001f);
+
+    /* Cross both axes, then hold the new heading through full recovery. */
+    for (int sign=-1;sign<=1;sign+=2) {
+        reset_state();
+        s_motion_state.tar_speed.vx_speed=3000;
+        s_motion_state.cmd_speed.vy_speed=sign*3000;
+        for(int n=0;n<2200;++n) {
+            float x=s_motion_state.tar_speed.vx_speed,y=s_motion_state.tar_speed.vy_speed;
+            chassis_ramp_update(dt);
+            float nx=s_motion_state.tar_speed.vx_speed,ny=s_motion_state.tar_speed.vy_speed;
+            NEAR(hypotf(nx-x,ny-y)<=6.001f,1,0);
+            NEAR(nx>=0 && ny*sign>=0 && ny*sign<=3000,1,0);
+            NEAR(s_motion_state.cmd_speed.vy_speed,sign*3000,0);
+            if(n==449) NEAR(ny*sign>nx,1,0); /* More than halfway turned by 450 ms. */
+            if(n==1149) NEAR(ny*sign>2850,1,0);
+            NEAR(s_reversal_braking,0,0);
+            if(!n) {
+                NEAR(s_turn_cap_mm_s,2000,.001f);
+                NEAR(ny/(3000-nx),sign*2.f/3,.001f);
+            }
+        }
+        NEAR(s_motion_state.tar_speed.vy_speed,sign*3000,0);
+        NEAR(s_motion_state.tar_speed.vx_speed,0,0);
+        NEAR(s_turn_cap_mm_s,0,0);
+    }
+    /* Repeated turns must re-arm the cap even midway through its recovery. */
+    for(int n=0;n<8;++n) {
+        float x=s_motion_state.tar_speed.vx_speed,y=s_motion_state.tar_speed.vy_speed;
+        float v=hypotf(x,y);
+        s_motion_state.cmd_speed=(app_sentry_chassis_speed_t){-3000*y/v,3000*x/v,0};
+        chassis_ramp_update(dt);
+        NEAR(s_turn_cap_mm_s,2000,.01f);
+        for(int j=1;j<650;++j) chassis_ramp_update(dt);
+        NEAR(s_turn_cap_mm_s>2000 && s_turn_cap_mm_s<3000,1,0);
+    }
+    const app_sentry_chassis_speed_t exits[]={{0,0,0},{-3000,0,0},{0,3000,2},{0,3000,0}};
+    for(unsigned i=0;i<4;++i) {
+        reset_state();
+        s_motion_state.tar_speed.vx_speed=2500;
+        s_motion_state.cmd_speed.vy_speed=3000;
+        chassis_ramp_update(dt);
+        NEAR(s_turn_cap_mm_s,2000,.001f);
+        if(i==3) chassis_turn_limit_enable=0;
+        s_motion_state.cmd_speed=exits[i];
+        chassis_ramp_update(dt);
+        NEAR(s_turn_cap_mm_s,0,0);
+        if(i==1) NEAR(s_reversal_braking,1,0);
+        if(i==2) NEAR(s_motion_state.tar_speed.vy_speed,3000,0);
+        chassis_turn_limit_enable=1;
+    }
+    s_turn_cap_mm_s=2000;
+    test_rx.speed.vx=SENTRY_CHASSIS_ESTOP;
+    app_sentry_chassis_ctrl();
+    NEAR(s_turn_cap_mm_s,0,0);
+    NEAR(s_motion_state.tar_speed.vy_speed,0,0);
+    puts("PASS: adaptive high-speed turn, slew, recovery, reversal, bypass, override and ESTOP");
+#endif
+}
+static void test_reversal(void)
+{
+#if SENTRY_CHASSIS_RAMP_ENABLE
+    for (int deg=0;deg<360;++deg) {
+        reset_state();
+        float a=deg*LIB_PI/180, x=cosf(a), y=sinf(a);
+        s_motion_state.tar_speed=(app_sentry_chassis_speed_t){2500*x,2500*y,0};
+        s_motion_state.cmd_speed=(app_sentry_chassis_speed_t){-2900*x-400*y,-2900*y+400*x,0};
+        float last=2500, step=release_decel(x,y)*.001f;
+        for (int n=0;n<800 && last>0;++n) {
+            chassis_ramp_update(.001f);
+            float vx=s_motion_state.tar_speed.vx_speed, vy=s_motion_state.tar_speed.vy_speed;
+            NEAR(vx*y-vy*x,0,.02f);
+            NEAR(vx*x+vy*y,fmaxf(0,last-step),.002f);
+            last=hypotf(vx,vy);
+        }
+        NEAR(last,0,0);
+        NEAR(s_reversal_braking,0,0);
+        s_motion_state.cmd_speed=(app_sentry_chassis_speed_t){0,1000,0};
+        chassis_ramp_update(.001f);
+        NEAR(s_motion_state.tar_speed.vy_speed,3,.001f);
+    }
+    reset_state();
+    s_motion_state.tar_speed.vx_speed=1000;
+    s_motion_state.cmd_speed=(app_sentry_chassis_speed_t){-1000,1000,0};
+    chassis_ramp_update(.001f);
+    NEAR(s_reversal_braking,1,0);
+    s_motion_state.cmd_speed.vy_speed=1500;
+    chassis_ramp_update(.001f);
+    NEAR(s_motion_state.tar_speed.vy_speed,0,0);
+    s_motion_state.cmd_speed.vx_speed=0;
+    chassis_ramp_update(.001f);
+    NEAR(s_reversal_braking,0,0);
+    NEAR(s_motion_state.tar_speed.vy_speed>0,1,0);
+    s_motion_state.cmd_speed=(app_sentry_chassis_speed_t){-1000,0,0};
+    chassis_ramp_update(.001f);
+    NEAR(s_reversal_braking,1,0);
+    test_rx.speed.vx=SENTRY_CHASSIS_ESTOP;
+    app_sentry_chassis_ctrl();
+    NEAR(s_reversal_braking,0,0);
+    NEAR(s_motion_state.tar_speed.vx_speed,0,0);
+    puts("PASS: adaptive reversal 360 directions, zero crossing, cancellation and ESTOP");
+#endif
+}
+static void test_launch_accel(void)
+{
+#if SENTRY_CHASSIS_RAMP_ENABLE
+    reset_state();
+    NEAR(launch_accel(1,0,0),3000,.01f);
+    NEAR(launch_accel(1,1,299*299),6000,.01f);
+    NEAR(launch_accel(1,0,300*300),3000,.01f);
+    NEAR(launch_accel(1,1,1800*1800),3250,.01f);
+    NEAR(launch_accel(1,1,2100*2100),4750,.01f);
+    NEAR(launch_accel(1,1,2400*2400),6000,.01f);
+    NEAR(s_launch_min_accel,0,0);
+    s_motion_state.cmd_speed = (app_sentry_chassis_speed_t){3000,0,0};
+    for (int i=0;i<200;++i) chassis_ramp_update(.001f);
+    s_motion_state.cmd_speed.vy_speed = 3000;
+    chassis_ramp_update(.001f);
+    NEAR(hypotf(s_motion_state.tar_speed.vx_speed-600,s_motion_state.tar_speed.vy_speed),3.25f,.001f);
+    const app_sentry_chassis_speed_t exits[] = {
+        {500,0,0}, {-3000,0,0}, {0,3000,0}, {3000,0,2}, {601,0,0}
+    };
+    for (unsigned n=0;n<sizeof(exits)/sizeof(exits[0]);++n) {
+        reset_state();
+        s_motion_state.tar_speed = (app_sentry_chassis_speed_t){600,0,0};
+        s_motion_state.cmd_speed = exits[n];
+        s_launch_min_accel = 3000;
+        chassis_ramp_update(.001f);
+        NEAR(s_launch_min_accel,0,0);
+    }
+    puts("PASS: adaptive launch cap, recovery and exits");
+#endif
+}
 static void test_speed_ramp(void)
 {
     reset_state();
 #if SENTRY_CHASSIS_RAMP_ENABLE
+    for (int deg = 0; deg < 360; ++deg) {
+        float angle = deg * LIB_PI / 180.0f;
+        float x = cosf(angle), y = sinf(angle);
+        float sine = sinf(2.0f * (angle - LIB_PI/4.0f));
+        float step = 6.0f - 3.0f*sine*sine;
+        reset_state();
+        s_motion_state.cmd_speed = (app_sentry_chassis_speed_t){2000*x,2000*y,0};
+        for (int n = 1; n <= 100; ++n) {
+            chassis_ramp_update(.001f);
+            NEAR(s_motion_state.tar_speed.vx_speed,n*step*x,.01f);
+            NEAR(s_motion_state.tar_speed.vy_speed,n*step*y,.01f);
+        }
+    }
+    puts("PASS: adaptive translation acceleration 360 directions");
+    reset_state();
     s_motion_state.cmd_speed.vx_speed = SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
-    for (int n = 0; n < 1000; ++n) {
+    for (int n = 0; n < 2000; ++n) {
         chassis_ramp_update(0.001f);
-        NEAR(s_motion_state.tar_speed.vx_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * 0.001f * (float)(n + 1), 0.03f);
+        NEAR(s_motion_state.tar_speed.vx_speed, 3.0f * (float)(n + 1), 0.03f);
     }
     /* 到达目标不继续累加；普通回中制动平滑，换向经过零。 */
     chassis_ramp_update(0.001f);
     NEAR(s_motion_state.tar_speed.vx_speed, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, 0.01f);
     s_motion_state.cmd_speed.vx_speed = 0.0f;
-    int brake_steps = (int)lroundf(1000.0f * SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2
-                                   / SENTRY_CHASSIS_LINEAR_DECEL_MM_S2);
     /* Body X is 45 degrees to the line joining the modules. */
     int release_steps = (int)ceilf(SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 / 3.5f);
     for (int n = 1; n < release_steps; ++n) chassis_ramp_update(0.001f);
@@ -131,9 +295,9 @@ static void test_speed_ramp(void)
 
     s_motion_state.tar_speed.vx_speed = SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
     s_motion_state.cmd_speed.vx_speed = -SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2;
-    for (int n = 0; n < brake_steps; ++n) chassis_ramp_update(0.001f);
+    for (int n = 0; n < release_steps; ++n) chassis_ramp_update(0.001f);
     NEAR(s_motion_state.tar_speed.vx_speed, 0.0f, 0.01f);
-    for (int n = 0; n < 1000; ++n) chassis_ramp_update(0.001f);
+    for (int n = 0; n < 2000; ++n) chassis_ramp_update(0.001f);
     NEAR(s_motion_state.tar_speed.vx_speed, -SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2, 0.01f);
 
     reset_state();
@@ -178,13 +342,14 @@ static void test_ramp_control_integration(void)
     app_sentry_chassis_ctrl();
     NEAR(s_motion_state.cmd_speed.vx_speed, 1000.0f, 0.0f);
 #if SENTRY_CHASSIS_RAMP_ENABLE
-    NEAR(s_motion_state.tar_speed.vx_speed, fminf(1000.0f, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * 0.001f), 0.0001f);
+    NEAR(s_motion_state.tar_speed.vx_speed, 3.0f, 0.0001f);
 #else
     NEAR(s_motion_state.tar_speed.vx_speed, 1000.0f, 0.0f);
 #endif
     /* 急停必须立刻清输出、清规划历史；解除后从零重新起步。 */
     test_rx.speed.vx = SENTRY_CHASSIS_ESTOP;
     app_sentry_chassis_ctrl();
+    NEAR(s_launch_min_accel,0,0);
     NEAR(s_motion_state.cmd_speed.vx_speed, 0.0f, 0.0f);
     NEAR(s_motion_state.tar_speed.vx_speed, 0.0f, 0.0f);
     NEAR(s_motion_state.tar_speed.vy_speed, 0.0f, 0.0f);
@@ -193,7 +358,7 @@ static void test_ramp_control_integration(void)
     test_rx.speed.vx = 1000;
     app_sentry_chassis_ctrl();
 #if SENTRY_CHASSIS_RAMP_ENABLE
-    NEAR(s_motion_state.tar_speed.vx_speed, fminf(1000.0f, SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * 0.001f), 0.0001f);
+    NEAR(s_motion_state.tar_speed.vx_speed, 3.0f, 0.0001f);
 #endif
     app_sentry_chassis_init();
     NEAR(s_motion_state.tar_speed.vx_speed, 0.0f, 0.0f);
@@ -444,6 +609,9 @@ int main(void)
     test_swerve_geometry();
     test_rotation_deadband();
     test_release_angles();
+    test_turn_limit();
+    test_reversal();
+    test_launch_accel();
     test_speed_ramp();
     test_ramp_control_integration();
     test_release_with_lagging_feedback();

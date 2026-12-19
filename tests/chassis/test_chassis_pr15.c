@@ -112,7 +112,7 @@ static void test_chassis_only_control(void){
  memset(&test_rx,0,sizeof(test_rx));pid_init_all();test_rx.speed.vx=1000;
  app_sentry_chassis_ctrl();
 #if SENTRY_CHASSIS_RAMP_ENABLE
- NEAR(s_motion_state.tar_speed.vx_speed,SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2*.001f,.001f);
+ NEAR(s_motion_state.tar_speed.vx_speed,3.0f,.001f);
 #else
  NEAR(s_motion_state.tar_speed.vx_speed,1000,0);
 #endif

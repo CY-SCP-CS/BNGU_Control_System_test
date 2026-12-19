@@ -30,6 +30,10 @@ volatile app_sentry_chassis_debug_t app_sentry_chassis_debug;
 
 static app_sentry_chassis_motor_state_t s_motor_state;
 static app_sentry_chassis_motion_state_t s_motion_state;
+static uint8_t s_reversal_braking;
+static float s_turn_cap_mm_s; /* zero means no turn limit */
+static float s_reversal_boost; /* fraction above direction-based braking, 0..0.15 */
+static float s_launch_min_accel; /* mm/s^2, zero when no launch is active */
 static app_sentry_chassis_power_state_t s_power_state = {
     .model_config = APP_SENTRY_POWER_MODEL_DEFAULT_CONFIG,
     .tar_power = SENTRY_CHASSIS_TAR_POWER,
@@ -138,6 +142,24 @@ static void motion_gyro_sample(void)
     (void)drv_imu_port_async_start();
 }
 
+#if SENTRY_CHASSIS_RAMP_ENABLE
+/* Independent Watch switch. Use the current chassis gyro, not wheel-derived yaw.
+ * First reversal tick uses normal braking. Rise over 30 ms at 1 kHz, withdraw
+ * immediately on yaw or invalid feedback. No boost outside the braking phase. */
+volatile uint32_t chassis_reversal_boost_enable = 1U;
+static void reversal_boost_update(float gyro_z, unsigned fresh)
+{
+    const float full_rad_s = 0.15f, off_rad_s = 0.50f;
+    const float rate = fabsf(gyro_z);
+    if (!s_reversal_braking || !fresh || chassis_reversal_boost_enable != 1U ||
+        !isfinite(rate) || rate >= off_rad_s) {
+        s_reversal_boost = 0.0f;
+        return;
+    }
+    float weight = fminf(1.0f, (off_rad_s - rate) / (off_rad_s - full_rad_s));
+    s_reversal_boost = fminf(0.15f * weight, s_reversal_boost + 0.005f);
+}
+#endif
 /* Keep the original ramp state and flip decision intact. Only the two
  * wheel targets get the bounded velocity correction, before wheel PID. */
 static void chassis_yaw_update(unsigned stopped, unsigned fresh)
@@ -178,6 +200,75 @@ static void chassis_yaw_update(unsigned stopped, unsigned fresh)
 #else
 static void chassis_yaw_update(unsigned stopped, unsigned fresh) { (void)stopped; (void)fresh; }
 #endif
+#if SENTRY_CHASSIS_RAMP_ENABLE && !defined(SENTRY_HOST_NO_IMU)
+/* 1 kHz. Watch state: 0 normal, 1 limiting, 2 braking / waiting for neutral.
+ * No new yaw request: only reduce the planar target through the existing ramp. */
+volatile uint32_t chassis_spin_guard_enable = 1U;
+volatile uint32_t chassis_spin_guard_state;
+static struct {
+    unsigned high_ms, severe_ms, calm_ms, coast_ms;
+    unsigned latched;
+} s_spin_guard;
+
+static void spin_guard_reset(void)
+{
+    memset(&s_spin_guard, 0, sizeof(s_spin_guard));
+    chassis_spin_guard_state = 0U;
+}
+
+/* Called before the reversal/turn logic. Always keep the raw command intact.
+ * On IMU loss, never start a new intervention or release a latched stop. */
+static float spin_guard_update(int translating, float cmd_sq, float planned_sq)
+{
+    const float rate = fabsf(s_motion_gyro_z);
+    const int valid = isfinite(rate) && rate <= 15.0f;
+    if (chassis_spin_guard_enable != 1U) {
+        spin_guard_reset();
+        return 1.0f;
+    }
+    if (s_spin_guard.latched) {
+        if (valid && rate < 0.30f && translating && cmd_sq == 0.0f && planned_sq == 0.0f) {
+            if (++s_spin_guard.calm_ms >= 100U) {
+                spin_guard_reset();
+                return 1.0f;
+            }
+        } else {
+            s_spin_guard.calm_ms = 0U;
+        }
+        return 0.0f;
+    }
+    chassis_spin_guard_state = 0U;
+    if (!translating) {
+        s_spin_guard.high_ms = s_spin_guard.severe_ms = 0U;
+        s_spin_guard.coast_ms = 150U;
+        return 1.0f;
+    }
+    if (s_spin_guard.coast_ms) {
+        --s_spin_guard.coast_ms;
+        return 1.0f;
+    }
+    /* Short transients near 2 rad/s occur during full-speed reversals.
+     * Keep limiting there, but require persistence or a more severe spin. */
+    s_spin_guard.high_ms = valid && rate >= 1.5f ? s_spin_guard.high_ms + 1U : 0U;
+    s_spin_guard.severe_ms = valid && rate >= 2.5f ? s_spin_guard.severe_ms + 1U : 0U;
+    if (s_spin_guard.high_ms >= 300U || s_spin_guard.severe_ms >= 30U) {
+        s_spin_guard.latched = 1U;
+        chassis_spin_guard_state = 2U;
+        return 0.0f;
+    }
+    if (!valid || rate <= 0.5f) return 1.0f;
+
+    /* Taper the target speed ceiling from full at 0.5 rad/s to 1500 mm/s
+     * at 1.0 and 600 at 1.5. Never rescale the planned velocity in place. */
+    const float full = sqrtf(SENTRY_CHASSIS_VX_TAR_SPEED_MAX * SENTRY_CHASSIS_VX_TAR_SPEED_MAX +
+                             SENTRY_CHASSIS_VY_TAR_SPEED_MAX * SENTRY_CHASSIS_VY_TAR_SPEED_MAX);
+    float cap = rate < 1.0f ? full - (full - 1500.0f) * (rate - 0.5f) * 2.0f
+                            : fmaxf(600.0f, 1500.0f - (rate - 1.0f) * 1800.0f);
+    if (cmd_sq <= cap*cap) return 1.0f;
+    chassis_spin_guard_state = 1U;
+    return cap / sqrtf(cmd_sq);
+}
+#endif
 /* TEMP_CHASSIS_VOFA_BEGIN 01_INCLUDE */
 #include "app_sentry_chassis_vofa_debug.h"
 /* TEMP_CHASSIS_VOFA_END 01_INCLUDE */
@@ -192,13 +283,17 @@ static const float s_steer_direction[2] = {
     SENTRY_STEER_L_DIRECTION, SENTRY_STEER_R_DIRECTION,
 };
 
-/* 仅在正常停车末段同步释放两轮积分。保留速度比例制动和本周期的误差更新。
+/* 在正常停车或保护停车末段同步释放两轮积分。保留速度比例制动和本周期的误差更新。
  * 1 kHz 下每周期最多释放 1 mm 的累积速度误差，当前 Ki 对应 40 个电流指令单位。 */
 static void drive_integral_release(uint32_t now, const uint32_t rx_ms[MOTOR_COUNT])
 {
-    if (s_motion_state.cmd_speed.vx_speed != 0.0f ||
-        s_motion_state.cmd_speed.vy_speed != 0.0f ||
-        s_motion_state.cmd_speed.vw_speed != 0.0f) return;
+    int stopping = s_motion_state.cmd_speed.vx_speed == 0.0f &&
+        s_motion_state.cmd_speed.vy_speed == 0.0f &&
+        s_motion_state.cmd_speed.vw_speed == 0.0f;
+#if SENTRY_CHASSIS_RAMP_ENABLE && !defined(SENTRY_HOST_NO_IMU)
+    stopping = stopping || s_spin_guard.latched;
+#endif
+    if (!stopping) return;
 
     for (int i = 0; i < 2; ++i) {
         uint8_t motor = s_drive_index[i];
@@ -308,6 +403,13 @@ void app_sentry_chassis_init(void)
 {
     memset(&s_motion_state.cmd_speed, 0, sizeof(s_motion_state.cmd_speed));
     memset(&s_motion_state.tar_speed, 0, sizeof(s_motion_state.tar_speed));
+    s_turn_cap_mm_s = 0.0f;
+    s_reversal_braking = 0U;
+#if SENTRY_CHASSIS_RAMP_ENABLE && !defined(SENTRY_HOST_NO_IMU)
+    spin_guard_reset();
+#endif
+    s_reversal_boost = 0.0f;
+    s_launch_min_accel = 0.0f;
     memset(&s_motion_state.planar_ramp,0,sizeof(s_motion_state.planar_ramp));
     lib_lpf_init(&s_power_state.measure_lpf, s_config.power_cutoff_hz);
     lib_lpf_init(&s_motion_state.omega_tx_lpf, s_config.omega_cutoff_hz);
@@ -452,15 +554,19 @@ void app_sentry_chassis_ctrl(void)
             s_motion_state.cur_speed.vw_speed / s_motion_state.tar_speed.vw_speed,
             0.0f, 1.0f);
     }
-    chassis_ramp_update(0.001f);
-
     uint32_t now = bsp_tim_get_tick_ms();
     unsigned fresh = s_model_motor_seen_snapshot == ((1U << MOTOR_COUNT)-1U);
     for (unsigned i=0; i<MOTOR_COUNT; ++i)
         if (now-rx_ms[i] > 10U) fresh = 0U;
-    app_sentry_chassis_speed_t wheel_input = s_motion_state.tar_speed;
 #ifndef SENTRY_HOST_NO_IMU
     motion_gyro_sample();
+#if SENTRY_CHASSIS_RAMP_ENABLE
+    reversal_boost_update(s_motion_gyro_z, fresh);
+#endif
+#endif
+    chassis_ramp_update(0.001f);
+    app_sentry_chassis_speed_t wheel_input = s_motion_state.tar_speed;
+#ifndef SENTRY_HOST_NO_IMU
     spin_lead_apply(&wheel_input, fresh);
 #endif
     inverse_kinematics(&wheel_input);
@@ -587,6 +693,16 @@ static void chassis_reset(void)
     memset(s_motor_state.current, 0, sizeof(s_motor_state.current));
     memset(&s_motion_state.cmd_speed, 0, sizeof(s_motion_state.cmd_speed));
     memset(&s_motion_state.tar_speed, 0, sizeof(s_motion_state.tar_speed));
+    s_turn_cap_mm_s = 0.0f;
+    s_reversal_braking = 0U;
+#if SENTRY_CHASSIS_RAMP_ENABLE && !defined(SENTRY_HOST_NO_IMU)
+    /* A CAN timeout or ESTOP is not proof of stick neutral. Clear pending
+     * timers but retain an existing lock until valid commands resume. */
+    if (s_spin_guard.latched) s_spin_guard.calm_ms = 0U;
+    else spin_guard_reset();
+#endif
+    s_reversal_boost = 0.0f;
+    s_launch_min_accel = 0.0f;
     memset(&s_motion_state.planar_ramp, 0, sizeof(s_motion_state.planar_ramp));
     memset(&s_motion_state.cur_speed, 0, sizeof(s_motion_state.cur_speed));
     lib_lpf_init(&s_motion_state.omega_tx_lpf, s_config.omega_cutoff_hz);
@@ -596,7 +712,7 @@ static void chassis_reset(void)
 }
 
 #if SENTRY_CHASSIS_RAMP_ENABLE
-/* 仅用于底盘同向平移减速及松杆。用规划向量与两舵轮连线的锐角，正反向共用曲线。
+/* 底盘平移减速、松杆及反打共用的基础减速度。用规划向量与两舵轮连线的锐角，正反向共用曲线。
  * 试验值按 0..90 度每 15 度插值，单位 mm/s^2。与 VOFA、IMU 无关。 */
 static float release_decel(float x, float y)
 {
@@ -612,6 +728,64 @@ static float release_decel(float x, float y)
     return fminf(SENTRY_CHASSIS_LINEAR_DECEL_MM_S2,
                  limits[i] + (bin - (float)i) * (limits[i+1] - limits[i]));
 }
+
+/* Nonzero command relative to the module line: sin(2 theta) = 2 sin(theta) cos(theta). */
+static float translation_accel(float x, float y)
+{
+    float cross = y*SENTRY_WHEEL_HALF_BASE - x*SENTRY_WHEEL_HALF_TRACK;
+    float dot = x*SENTRY_WHEEL_HALF_BASE + y*SENTRY_WHEEL_HALF_TRACK;
+    float sin2 = 2.0f*cross*dot / (cross*cross + dot*dot);
+    return SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 * (1.0f - 0.5f*sin2*sin2);
+}
+
+/* Ignore stick direction jitter below 300 mm/s. As the chassis yaws, the
+ * instantaneous limit can rise even with the stick held still. Allow a small
+ * recovery, then blend back to the normal curve over 1800..2400 mm/s. */
+static float launch_accel(float x, float y, float planned_sq)
+{
+    const float nominal = translation_accel(x, y);
+    if (planned_sq >= 2400.0f*2400.0f) {
+        s_launch_min_accel = 0.0f;
+        return nominal;
+    }
+    if (planned_sq < 300.0f*300.0f || s_launch_min_accel == 0.0f)
+        s_launch_min_accel = nominal;
+    else
+        s_launch_min_accel = fminf(s_launch_min_accel, nominal);
+
+    float limit = s_launch_min_accel + 250.0f;
+    if (planned_sq > 1800.0f*1800.0f) {
+        float blend = (sqrtf(planned_sq) - 1800.0f) / 600.0f;
+        limit += blend * (SENTRY_CHASSIS_LINEAR_ACCEL_MM_S2 - s_launch_min_accel);
+    }
+    return fminf(nominal, limit);
+}
+
+/* Limit the requested magnitude, never the current vector. The existing
+ * 2-D ramp still bounds every output step. Keep raw commands for the
+ * reversal decision, yaw control and telemetry. */
+volatile uint32_t chassis_turn_limit_enable = 1U;
+static float turn_target_scale(float cmd_sq, float planned_sq, float dot, float dt)
+{
+    const float corner = 2000.0f; /* mm/s */
+    const float recovery = 1500.0f; /* mm/s^2 */
+    const float cos15 = 0.96592583f, cos30 = 0.86602540f;
+    const float full = sqrtf(SENTRY_CHASSIS_VX_TAR_SPEED_MAX * SENTRY_CHASSIS_VX_TAR_SPEED_MAX +
+                             SENTRY_CHASSIS_VY_TAR_SPEED_MAX * SENTRY_CHASSIS_VY_TAR_SPEED_MAX);
+    float cap = full;
+    if (cmd_sq > corner*corner && planned_sq > 1000.0f*1000.0f) {
+        float speed = sqrtf(planned_sq);
+        float cosine = dot / (speed * sqrtf(cmd_sq));
+        float turn = lib_clamp((cos15 - cosine) / (cos15 - cos30), 0.0f, 1.0f);
+        float blend = fminf(1.0f, (speed - 1000.0f) / 400.0f);
+        cap -= (full - corner) * turn * blend;
+    }
+    /* A fleeting alignment between two turns must not restore full speed. */
+    if (s_turn_cap_mm_s > 0.0f)
+        cap = fminf(cap, s_turn_cap_mm_s + recovery*dt);
+    s_turn_cap_mm_s = cap < full ? cap : 0.0f;
+    return s_turn_cap_mm_s > 0.0f && cmd_sq > cap*cap ? cap / sqrtf(cmd_sq) : 1.0f;
+}
 #endif
 
 static void chassis_ramp_update(float dt)
@@ -625,34 +799,79 @@ static void chassis_ramp_update(float dt)
     app_sentry_velocity_ramp_t *ramp = &s_motion_state.planar_ramp;
     /* 云台逐步回中时，第一帧低于当前规划速度的同向指令即按夹角减速。
      * 按二维增量限幅，不能按比例缩放旧速度，否则会忽略新指令的方向。 */
-    const float x = s_motion_state.cmd_speed.vx_speed;
-    const float y = s_motion_state.cmd_speed.vy_speed;
-    const float cmd_sq = x*x + y*y;
+    float x = s_motion_state.cmd_speed.vx_speed;
+    float y = s_motion_state.cmd_speed.vy_speed;
+    float cmd_sq = x*x + y*y;
     const float planned_sq = ramp->x*ramp->x + ramp->y*ramp->y;
-    const int slowing = cmd_sq < planned_sq &&
-        (cmd_sq == 0.0f || x*ramp->x + y*ramp->y > 0.0f);
-    if (slowing && s_motion_state.cmd_speed.vw_speed == 0.0f &&
-        s_motion_state.tar_speed.vw_speed == 0.0f &&
-        ramp->rotation_speed == 0.0f && !ramp->spin_bypass) {
-        float dx = x - ramp->x, dy = y - ramp->y;
+    float omega = s_motion_state.cmd_speed.vw_speed;
+    int translating = omega == 0.0f && s_motion_state.tar_speed.vw_speed == 0.0f &&
+        ramp->rotation_speed == 0.0f && !ramp->spin_bypass;
+#ifndef SENTRY_HOST_NO_IMU
+    float guard_scale = spin_guard_update(translating, cmd_sq, planned_sq);
+    if (s_spin_guard.latched) {
+        /* A new stick or wheel command cannot bypass the neutral interlock. */
+        omega = 0.0f;
+        translating = 1;
+    }
+    if (guard_scale < 1.0f) {
+        x *= guard_scale;
+        y *= guard_scale;
+        cmd_sq = x*x + y*y;
+    }
+#endif
+    const float dot = x*ramp->x + y*ramp->y;
+    /* Enter at >=135 degrees. Keep braking through direction jitter until
+     * planned rest, a lateral/forward command, or a rotation request.
+     * Never queue the reverse command: re-read the latest input each tick. */
+    s_reversal_braking = translating && dot < 0.0f &&
+        (s_reversal_braking || 2.0f*dot*dot >= cmd_sq*planned_sq);
+    if (!s_reversal_braking) s_reversal_boost = 0.0f;
+    /* Detect stick release or guard braking before the turn cap. A turn cap must not
+     * invoke the slower release curve during a constant-speed turn. */
+    const int slowing = s_reversal_braking ||
+        (cmd_sq < planned_sq && (cmd_sq == 0.0f || dot > 0.0f));
+    if (translating && !s_reversal_braking && cmd_sq > 0.0f && planned_sq > 0.0f &&
+        chassis_turn_limit_enable == 1U) {
+        float scale = turn_target_scale(cmd_sq, planned_sq, dot, dt);
+        x *= scale;
+        y *= scale;
+        cmd_sq = x*x + y*y;
+    } else {
+        s_turn_cap_mm_s = 0.0f;
+    }
+    const int accelerating = cmd_sq > planned_sq &&
+        (x-ramp->x)*ramp->x + (y-ramp->y)*ramp->y >= 0.0f;
+    if (translating && (slowing || accelerating)) {
+        const float target_x = s_reversal_braking ? 0.0f : x;
+        const float target_y = s_reversal_braking ? 0.0f : y;
+        float dx = target_x - ramp->x, dy = target_y - ramp->y;
         float distance = sqrtf(dx*dx + dy*dy);
-        float step = release_decel(ramp->x, ramp->y) * dt;
+        if (slowing) s_launch_min_accel = 0.0f;
+        float limit = slowing ? release_decel(ramp->x, ramp->y)
+                              : launch_accel(x, y, planned_sq);
+        if (s_reversal_braking)
+            limit = fminf(SENTRY_CHASSIS_LINEAR_DECEL_MM_S2, limit * (1.0f + s_reversal_boost));
+        float step = limit * dt;
         if (distance > step) {
             float fraction = step / distance;
             ramp->x += dx * fraction;
             ramp->y += dy * fraction;
         } else {
-            ramp->x = x;
-            ramp->y = y;
+            s_launch_min_accel = 0.0f;
+            s_reversal_braking = 0U;
+            s_reversal_boost = 0.0f;
+            ramp->x = target_x;
+            ramp->y = target_y;
         }
     } else {
+        s_launch_min_accel = 0.0f;
         app_sentry_velocity_ramp_update_for_motion(ramp,
-            s_motion_state.cmd_speed.vx_speed, s_motion_state.cmd_speed.vy_speed,
-            s_motion_state.cmd_speed.vw_speed, dt);
+            x, y,
+            omega, dt);
     }
     s_motion_state.tar_speed.vx_speed = s_motion_state.planar_ramp.x;
     s_motion_state.tar_speed.vy_speed = s_motion_state.planar_ramp.y;
-    float dw = s_motion_state.cmd_speed.vw_speed - s_motion_state.tar_speed.vw_speed;
+    float dw = omega - s_motion_state.tar_speed.vw_speed;
     float max_angular_step = (dw * s_motion_state.tar_speed.vw_speed < 0.0f
         ? SENTRY_CHASSIS_ANGULAR_DECEL_RAD_S2
         : SENTRY_CHASSIS_ANGULAR_ACCEL_RAD_S2) * dt;
