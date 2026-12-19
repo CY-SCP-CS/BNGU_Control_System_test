@@ -5,14 +5,10 @@
 
 #include "Drv/Drv_imu/drv_imu.h"
 
-#define HERO_YAW_FEEDBACK_ID   0x141U
-#define HERO_PITCH_FEEDBACK_ID 0x206U
-
 /* 摄像头 Pitch 实测位置，抬头时编码器读数减小。 */
-#define HERO_PITCH_TOP_COUNT     3486U
-#define HERO_PITCH_CENTER_COUNT  4465U
-#define HERO_PITCH_BOTTOM_COUNT  4940U
-#define HERO_PITCH_POSITION_DEADBAND_COUNT  3.0f
+#define HERO_PITCH_TOP_COUNT     3875U
+#define HERO_PITCH_CENTER_COUNT  4614U
+#define HERO_PITCH_BOTTOM_COUNT  4830U
 
 /** 在 CAN2 启动后、IMU 标定前将 Yaw 编码器归零。 */
 void app_armored_gimbal_yaw_home(void);
