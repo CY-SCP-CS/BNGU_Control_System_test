@@ -4,9 +4,13 @@
 #include "App/Navigation/chassis.h"
 #include "Drv/Drv_imu/drv_imu.h"
 #include "Drv/Drv_dbus/drv_dbus.h"
+#include "Drv/Drv_game_controller/drv_game_controller.h"
 #include "Lib/Lib_math/lib_math.h"
 #include "Navigation_cfg.h"
 #include <math.h>
+
+#define NAV_GAME_CONTROLLER_DEADZONE 0.1f
+#define NAV_GAME_CONTROLLER_TIMEOUT_MS 100U
 
 typedef enum {
     DBUS_CTRL,
@@ -146,6 +150,7 @@ void navigation_ctrl_init(drv_imu_t *imu_instance)
     drv_imu_set_euler_mode(imu,DRV_IMU_EULER_ZYX);
     chassis_init();
     drv_dbus_port_init();
+    (void)drv_game_controller_uart_init(&huart1);
 
     navigation_state.frame = NAV_FRAME_BODY;
     navigation_state.speed_cmd = (navigation_speed_cmd_t){0};
@@ -173,6 +178,12 @@ static float navigation_dbus_channel_map(uint16_t channel, float max_value)
 
     float value = ((float)channel - DRV_DBUS_CHANNEL_CENTER) / DRV_DBUS_CHANNEL_RANGE;
     return lib_clamp(value, -1.0f, 1.0f) * max_value;
+}
+
+/* 驱动已校验摇杆范围 [-1, 1]，沿用原手柄的反向映射，死区外不重缩放。 */
+static float navigation_game_controller_map(float value)
+{
+    return fabsf(value) <= NAV_GAME_CONTROLLER_DEADZONE ? 0.0f : -6.0f * value;
 }
 
 /** 将毫米转换为米；同样适用于将 mm/s 转换为 m/s。 */
@@ -243,6 +254,8 @@ static void navigation_mode_choose(void)
 static void navigation_set_speed_cmd(void)
 {
     navigation_read_dbus_data();
+    /* 在导航车的 5 ms 遥控周期内消费串口数据，切档时不积压旧帧。 */
+    (void)drv_game_controller_uart_process();
     if (!dbus) {
         navigation_state.speed_cmd = (navigation_speed_cmd_t){0};
         chassis_stop();
@@ -268,11 +281,28 @@ static void navigation_set_speed_cmd(void)
                 navigation_state.speed_cmd.vy,navigation_state.speed_cmd.wz,imu->euler.yaw);}
             break;
 
-        case GAME_CTRLER_CTRL:
-            // 还没写，不急
-            navigation_state.speed_cmd = (navigation_speed_cmd_t){0};
-            chassis_stop();
+        case GAME_CTRLER_CTRL: {
+            drv_game_controller_buttons_t game_ctrler;
+            if (!drv_game_controller_uart_read(&game_ctrler, NAV_GAME_CONTROLLER_TIMEOUT_MS)) {
+                navigation_state.speed_cmd = (navigation_speed_cmd_t){0};
+                chassis_stop();
+                return;
+            }
+            navigation_state.speed_cmd.vx = navigation_game_controller_map(game_ctrler.ly);
+            navigation_state.speed_cmd.vy = navigation_game_controller_map(game_ctrler.lx);
+            navigation_state.speed_cmd.wz = navigation_game_controller_map(game_ctrler.rx);
+            const navigation_speed_cmd_t cmd = navigation_state.speed_cmd;
+            if (navigation_state.frame == NAV_FRAME_BODY) {
+                chassis_ctrl_body(cmd.vx, cmd.vy, cmd.wz);
+            } else if (navigation_state.frame == NAV_FRAME_WORLD &&
+                       imu && s_imu_ready && drv_imu_port_is_online(20U)) {
+                chassis_ctrl_world(cmd.vx, cmd.vy, cmd.wz, imu->euler.yaw);
+            } else {
+                navigation_state.speed_cmd = (navigation_speed_cmd_t){0};
+                chassis_stop();
+            }
             break;
+        }
 
         case RECEIVE_CAN1_CTRL:
         navigation_state.frame = NAV_FRAME_BODY;
