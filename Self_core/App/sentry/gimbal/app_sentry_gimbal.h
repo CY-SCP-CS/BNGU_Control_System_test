@@ -1,11 +1,12 @@
 /**
  * @file    app_sentry_gimbal.h
- * @brief   哨兵云台控制：双 yaw 独立 PID、pitch 重力补偿和发射机构控制
+ * @brief   哨兵云台控制：双 yaw 可选 PID/LQR/LQI、pitch 补偿和发射机构控制
  * @note    CAN2 连接本板电机，CAN1 交换板间指令与状态。
  */
 #ifndef APP_SENTRY_GIMBAL_H
 #define APP_SENTRY_GIMBAL_H
 
+#include "project_cfg.h" /* Load feature switches before conditional type declarations. */
 #include "lib_typedef.h"
 #include "lib_pid.h"
 #include "lib_filter.h"
@@ -13,6 +14,13 @@
 #include "app_gimbal_comm.h"
 #include "drv_imu.h"
 #include "app_sentry_common.h"
+#include "app_sentry_yaw_lq.h"
+#if SENTRY_YAW_ID_ENABLE
+#include "identification/app_sentry_yaw_id.h"
+#endif
+#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+#include "app_sentry_yaw_eso.h"
+#endif
 
 /** 云台控制命令。 */
 typedef struct {
@@ -157,6 +165,13 @@ typedef struct {
     app_sentry_gimbal_startup_t startup;
     app_sentry_gimbal_tx_stats_t chassis_tx;
     app_sentry_gimbal_pid_state_t pid;
+    app_sentry_yaw_lq_state_t yaw_lq;
+#if SENTRY_YAW_ID_ENABLE
+    app_sentry_yaw_id_t yaw_id;
+#endif
+#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    app_sentry_yaw_eso_t yaw_eso;
+#endif
 } app_sentry_gimbal_debug_t;
 
 /**

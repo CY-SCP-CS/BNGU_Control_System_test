@@ -17,6 +17,9 @@
 #include "drv_referee.h"
 #include "drv_vofa.h"
 #include "drv_mag_port.h"
+#if CURRENT_BOARD == BOARD_GIMBAL && CURRENT_ROBOT == ROBOT_HERO
+#include "Drv/Drv_servo/drv_servo_port.h"
+#endif
 
 #include "app_chassis_comm.h"
 #include "app_control.h"
@@ -25,6 +28,9 @@
 #include "app_sentry_gimbal.h"
 #include "App/Armored/chassis/app_Armored_ui.h"
 #include "App/Armored/chassis/app_Armored_ctrl.h"
+#include "App/Armored/chassis/app_Armored_super_cap.h"
+#include "App/Armored/gimbal/app_Armored_extension_ctrl.h"
+#include "App/Armored/gimbal/app_Armored_gimbal.h"
 #include "App/Navigation/navigation_ctrl.h"
 
 #if CURRENT_BOARD == BOARD_CHASSIS
@@ -37,8 +43,10 @@ static void app_init_chassis_robot(void)
     drv_imu_set_algorithm(&app_chassis_imu, IMU_AHRS_ALGORITHM);
 
 #if CURRENT_ROBOT == ROBOT_HERO
+    bsp_tim_tick_us_start();
     app_control_ui_init();
     app_armored_ctrl_init_temp(&app_chassis_imu); // 临时：麦轮 PID、关节 MIT 调参
+    //app_armored_super_cap_init();
 #elif CURRENT_ROBOT == ROBOT_INFANTRY
     /* 预留：App/infantry/chassis/app_infantry_chassis_init() */
 #elif CURRENT_ROBOT == ROBOT_SENTRY
@@ -53,13 +61,18 @@ drv_imu_t app_gimbal_imu;
 
 static void app_init_gimbal_robot(void)
 {
-    drv_imu_port_init(&app_gimbal_imu);
+#if CURRENT_ROBOT == ROBOT_HERO
+    app_armored_gimbal_yaw_home();
+#endif
+    drv_imu_port_init(&app_gimbal_imu);//将app_gimbal_imu数据传入
     (void)drv_mag_port_init();
     drv_imu_set_algorithm(&app_gimbal_imu, IMU_AHRS_ALGORITHM);
     app_gimbal_comm_init();
 
 #if CURRENT_ROBOT == ROBOT_HERO
-    /* 预留：App/hero/gimbal/app_hero_gimbal_init(&app_gimbal_imu) */
+    app_armored_extension_init();
+    app_armored_gimbal_init(&app_gimbal_imu);
+    drv_servo_port_init();
 #elif CURRENT_ROBOT == ROBOT_INFANTRY
     /* 预留：App/infantry/gimbal/app_infantry_gimbal_init(&app_gimbal_imu) */
 #elif CURRENT_ROBOT == ROBOT_SENTRY

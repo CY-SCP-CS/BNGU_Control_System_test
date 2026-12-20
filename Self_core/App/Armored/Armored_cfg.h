@@ -44,7 +44,13 @@
 #define GRAVITY_ARMORED 100    //先乱给一个100N重力
 
 /* 滑轨模块M3508信息 */
-#define EXTENSION_MOTOR_L_FEEDBACK_ID 0x201U  //现在id不知道多少，乱给的
-#define EXTENSION_MOTOR_R_FEEDBACK_ID 0x202U
+#define EXTENSION_MOTOR_L_FEEDBACK_ID 0x202U  // 伸缩架左侧，电调 2
+#define EXTENSION_MOTOR_R_FEEDBACK_ID 0x201U  // 伸缩架右侧，电调 1
+#define EXTENSION_MOTOR_HIGH_L_FEEDBACK_ID 0x207U  // 升降架负向侧，上升时编码器计数减小
+#define EXTENSION_MOTOR_HIGH_R_FEEDBACK_ID 0x205U  // 升降架正向侧，上升时编码器计数增大
+
+//gimbal6020和翎控电机ID
+#define HERO_YAW_FEEDBACK_ID   0x141U
+#define HERO_PITCH_FEEDBACK_ID 0x209U
 
 #endif // BNGU_CONTROL_SYSTEM_ARMORED_CFG_H

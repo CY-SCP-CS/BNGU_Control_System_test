@@ -6,6 +6,7 @@
  *          协议定义参考: 2027高校系列赛通信协议 V1.0.0 (20261029)
  */
 #include "drv_referee.h"
+#include "drv_referee_crc16.h"
 
 #include "main.h"       /* HAL 库 / huart6 */
 #include <string.h>
@@ -78,7 +79,6 @@ static const uint8_t s_referee_crc8_table[256] = {
  * - 按最低有效位优先计算（反射实现）
  * 用于校验从 SOF 开始、除末尾 CRC16 外的整帧数据
  */
-#define DRV_REFEREE_CRC16_INIT 0xFFFF
 
 /* ── CRC 计算函数 ──────────────────────────────── */
 
@@ -87,18 +87,6 @@ static uint8_t calc_crc8(const uint8_t *data, uint16_t len)
     uint8_t crc = DRV_REFEREE_CRC8_INIT;
     while (len--) {
         crc = s_referee_crc8_table[crc ^ *data++];
-    }
-    return crc;
-}
-
-static uint16_t calc_crc16(const uint8_t *data, uint16_t len)
-{
-    uint16_t crc = DRV_REFEREE_CRC16_INIT;
-    while (len--) {
-        crc ^= *data++;
-        for (int i = 0; i < 8; i++) {
-            crc = (crc & 1U) ? (uint16_t)((crc >> 1) ^ 0x8408U) : (uint16_t)(crc >> 1);
-        }
     }
     return crc;
 }
@@ -394,7 +382,7 @@ static int parse_referee_packet(const uint8_t *buffer, uint32_t length)
 
     uint16_t received_crc;
     memcpy(&received_crc, buffer + total_len - PROTOCOL_CRC16_LEN, sizeof(received_crc));
-    if (calc_crc16(buffer, (uint16_t)(total_len - PROTOCOL_CRC16_LEN)) != received_crc) {
+    if (drv_referee_crc16(buffer, total_len - PROTOCOL_CRC16_LEN) != received_crc) {
         return -4;
     }
 
@@ -540,7 +528,7 @@ uint16_t drv_referee_build_frame(uint8_t *frame, uint16_t capacity,uint16_t cmd_
     frame[4] = calc_crc8(frame,4U);
     memcpy(frame + 5U, &cmd_id, sizeof(cmd_id));
     if (payload_len > 0U) {memcpy(frame + 7U , payload, payload_len);}
-    uint16_t crc16=calc_crc16(frame,7U + payload_len);
+    uint16_t crc16 = drv_referee_crc16(frame, 7U + payload_len);
     memcpy(frame + 7U + payload_len, &crc16, sizeof(crc16));
 
     return (uint16_t)frame_len;

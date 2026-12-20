@@ -1,20 +1,25 @@
 /**
  * @file    app_control.c
  * @brief   1kHz 定时控制与主循环后台任务调度
- * @note    控制由 TIM14 固定周期调用；裁判解析在主循环执行，CAN1 转发在 200Hz 执行。
+ * @note    TIM14 调度周期控制，CAN1 转发在 200 Hz 执行。主循环处理裁判解析和磁力计轮询。
  */
 #include "app_control.h"
 #include "drv_referee.h"
 #include "drv_buzzer.h"
 #include "Drv/Drv_game_controller/drv_game_controller.h"
 #include "drv_mag_port.h"
+#include "bsp_tim.h"
 #include "app_gimbal_comm.h"
 #include "project_cfg.h"
+#include "App/Armored/gimbal/app_Armored_extension_ctrl.h"
+#include "App/Armored/gimbal/app_Armored_gimbal.h"
 
 #include "app_sentry_chassis.h"
 #include "app_sentry_gimbal.h"
 #include "App/Navigation/navigation_ctrl.h"
+#include "App/Armored/chassis/app_Armored_super_cap.h"
 #include "App/Armored/chassis/app_Armored_ctrl.h"
+int32_t a_count = 0;
 // ─── 私有变量 ─────────────────────────
 #if CURRENT_BOARD == BOARD_GIMBAL && CURRENT_ROBOT == ROBOT_SENTRY
 static uint8_t s_control_divider;
@@ -58,6 +63,7 @@ static void app_control_chassis_robot_1khz(void)
 {
 #if CURRENT_ROBOT == ROBOT_HERO
     app_armored_ctrl_1khz_temp(); // 临时：麦轮 PID、关节 MIT 调参
+    //super_cap_ctrl_temp();
 #elif CURRENT_ROBOT == ROBOT_INFANTRY
     /* 预留：App/infantry/chassis/app_infantry_chassis_ctrl() */
 #elif CURRENT_ROBOT == ROBOT_SENTRY
@@ -73,7 +79,8 @@ static void app_control_chassis_robot_1khz(void)
 static void app_control_gimbal_robot_1khz(void)
 {
 #if CURRENT_ROBOT == ROBOT_HERO
-    /* 预留：App/hero/gimbal/app_hero_gimbal_ctrl() */
+    app_armored_extension_1khz(a_count);
+    app_armored_gimbal_ctrl_1khz();
 #elif CURRENT_ROBOT == ROBOT_INFANTRY
     /* 预留：App/infantry/gimbal/app_infantry_gimbal_ctrl() */
 #elif CURRENT_ROBOT == ROBOT_SENTRY
@@ -92,7 +99,6 @@ static void app_control_gimbal_robot_1khz(void)
 #elif CURRENT_ROBOT == ROBOT_NAVIGATION
     /* 预留：导航车云台控制调度。 */
 #endif
-    drv_mag_port_process();
 }
 #endif
 
@@ -113,6 +119,14 @@ void app_control_process(void)
 #if CURRENT_ROBOT == ROBOT_HERO
     (void)drv_game_controller_uart_process();
 #endif
+#elif CURRENT_BOARD == BOARD_GIMBAL
+    /* HAL 发起 I2C 中断传输前可能等待总线空闲。 */
+    static uint32_t last_mag_poll_ms;
+    const uint32_t now_ms = bsp_tim_get_tick_ms();
+    if (now_ms != last_mag_poll_ms) {
+        last_mag_poll_ms = now_ms;
+        drv_mag_port_process();
+    }
 #endif
 }
 

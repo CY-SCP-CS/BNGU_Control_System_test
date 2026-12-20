@@ -52,11 +52,22 @@ cmake-build-*/
 # ─── 其他 ─────────────────────────────────────────
 *.log
 *.bak
-/docs/assets
-# ─── 测试 ──────────────────────────────────────
+# ─── 本地工具、测试与文档 ────────────────────────
+/tools/
+/test/
 /tests/*
-/tests/test_referee_2027.c
-/tests/run_referee_2027.ps1
-/tests/stubs_referee/
-/tests/chassis/
-/tests/can_test/
+!/tests/chassis/
+/tests/chassis/*
+!/tests/chassis/test_can_timeout.c
+!/tests/chassis/stubs/
+/tests/chassis/stubs/*
+!/tests/chassis/stubs/bsp_tim.h
+!/tests/chassis/stubs/main.h
+/docs/
+MDK-ARM/BNGU_Control_System_Gimbal/
+
+# Vehicle-specific Keil outputs
+/MDK-ARM/SENTRY_Gimbal/
+/MDK-ARM/SENTRY_Chassis/
+/MDK-ARM/ARMORED_Chassis/
+/MDK-ARM/NAVIGATION_Chassis/

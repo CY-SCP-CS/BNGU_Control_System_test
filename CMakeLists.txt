@@ -51,7 +51,18 @@ add_executable(${CMAKE_PROJECT_NAME}
         Self_core/Drv/Drv_game_controller/drv_game_controller.c
         Self_core/Drv/Drv_game_controller/drv_game_controller_port.c
         Self_core/App/Armored/chassis/app_Armored_super_cap.c
-        Self_core/App/Armored/chassis/app_Armored_super_cap.h)
+        Self_core/App/Armored/chassis/app_Armored_super_cap.h
+        Self_core/Drv/Drv_referee/drv_video_link.c
+        Self_core/Drv/Drv_referee/drv_video_link.h
+        Self_core/Drv/Drv_referee/drv_video_link_port.c
+        Self_core/App/Armored/gimbal/app_Armored_gimbal.c
+        Self_core/App/Armored/gimbal/app_Armored_extension_ctrl.c
+        Self_core/App/Armored/gimbal/app_Armored_extension_ctrl.h
+        Self_core/App/Armored/chassis/app_Armored_keymap.c
+        Self_core/App/Armored/chassis/app_Armored_keymap.h
+        Self_core/App/common/input/app_input.c
+        Self_core/App/common/input/app_input.h
+        Self_core/App/Armored/chassis/app_Armored_cmd.h)
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
@@ -78,6 +89,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # ─── DRV ────────────────────────────────────────
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_buzzer/drv_buzzer.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_buzzer/drv_buzzer_port.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_servo/drv_servo_port.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_dbus/drv_dbus.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_dbus/drv_dbus_port.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_imu/drv_imu.c
@@ -118,6 +130,10 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/common/system/app_init.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/chassis/app_sentry_chassis.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/app_sentry_gimbal.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/identification/app_sentry_yaw_uart.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/identification/app_sentry_yaw_experiment.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/identification/app_sentry_yaw_id.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/app_sentry_yaw_eso.c
 )
 
 # Add include paths
