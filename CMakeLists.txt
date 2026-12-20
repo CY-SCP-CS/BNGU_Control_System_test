@@ -55,6 +55,7 @@ add_executable(${CMAKE_PROJECT_NAME}
         Self_core/Drv/Drv_referee/drv_video_link.c
         Self_core/Drv/Drv_referee/drv_video_link.h
         Self_core/Drv/Drv_referee/drv_video_link_port.c
+        Self_core/App/Armored/gimbal/app_Armored_gimbal.c
         Self_core/App/Armored/gimbal/app_Armored_extension_ctrl.c
         Self_core/App/Armored/gimbal/app_Armored_extension_ctrl.h
         Self_core/App/Armored/chassis/app_Armored_keymap.c
@@ -88,6 +89,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # ─── DRV ────────────────────────────────────────
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_buzzer/drv_buzzer.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_buzzer/drv_buzzer_port.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_servo/drv_servo_port.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_dbus/drv_dbus.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_dbus/drv_dbus_port.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_imu/drv_imu.c

@@ -2,36 +2,33 @@
 
 #include "drv_imu.h"
 #include "Bsp/bsp_can.h"
+#include "Bsp/bsp_uart.h"
 #include "Drv/Drv_dbus/drv_dbus.h"
 #include "Drv/Drv_motor/drv_motor.h"
 #include "Lib/Lib_math/lib_math.h"
 #include "Lib/Lib_pid/lib_pid.h"
-
+#include "App/Armored/Armored_cfg.h"
 #include <math.h>
+#include <string.h>
 
 #define HERO_YAW_QUERY_CAN_ID       0x141U
+#define HERO_ANGLE_FEEDBACK_CAN_ID  0x163U
+#define HERO_ANGLE_DELTA_CAN_ID     0x165U
 #define GIMBAL_CTRL_PERIOD_TICKS    4U
 #define GIMBAL_CTRL_DT              (GIMBAL_CTRL_PERIOD_TICKS * 0.001f)
-#define PITCH_SOFT_TARGET_RATE_CPS  3500
-#define PITCH_SOFT_ZONE_COUNT       128.0f
-#define PITCH_CURRENT_CAN_ID        0x1FEU
-#define PITCH_CURRENT_SLOT          (HERO_PITCH_FEEDBACK_ID - 0x205U)
-#if HERO_PITCH_FEEDBACK_ID < 0x205U || HERO_PITCH_FEEDBACK_ID > 0x208U
-#error "Pitch feedback ID outside the 0x1FE current group"
-#endif
-
-#define PITCH_SOFT_MIN_COUNT        ((float)HERO_PITCH_TOP_COUNT)
-#define PITCH_SOFT_MAX_COUNT        ((float)HERO_PITCH_BOTTOM_COUNT)
+#define PITCH_SOFT_ZONE_COUNT       100.0f
+#define PITCH_CURRENT_CAN_ID        0x2FEU
+#define PITCH_VOFA_CHANNEL_COUNT    16U
+#define PITCH_VOFA_FRAME_SIZE       (PITCH_VOFA_CHANNEL_COUNT * sizeof(float) + 4U)
+#define PITCH_CURRENT_SLOT          (HERO_PITCH_FEEDBACK_ID - 0x209U)
 #define YAW_MIN_COUNT               25400
 #define YAW_ZERO_COUNT              33540
 #define YAW_MAX_COUNT               40000
-#define YAW_HOME_PERIOD_MS          4U
 #define YAW_HOME_FEEDBACK_TIMEOUT_MS 20U
 #define YAW_HOME_TIMEOUT_MS         15000U
 #define YAW_HOME_TOLERANCE_DEG      1.0f
-#define YAW_HOME_SETTLED_FRAMES     3U
+ #define YAW_HOME_SETTLED_FRAMES     2U
 #define YAW_HOME_CURRENT_LIMIT      204
-float a = 0.7;
 
 typedef struct {
     lib_pid_t position_loop;
@@ -41,10 +38,11 @@ typedef struct {
 typedef struct {
     uint32_t query_submitted;
     uint32_t query_failed;
-    uint32_t current_submitted;
-    uint32_t current_failed;
     uint32_t frames_received;
     uint32_t feedback_decoded;
+    uint32_t home_first_feedback_ms;  /* 从回零开始计时，0 表示未收到反馈。 */
+    uint32_t home_elapsed_ms;
+    bool home_settled;
     uint8_t last_frame_length;
     uint8_t last_frame_command;
 } armored_gimbal_yaw_feedback_debug_t;
@@ -52,26 +50,54 @@ typedef struct {
 armored_gimbal_axis_pid_t s_yaw_pid;
 armored_gimbal_axis_pid_t s_pitch_pid;
 drv_motor_data_t s_yaw_feedback;
-volatile armored_gimbal_yaw_feedback_debug_t s_yaw_feedback_debug;
+armored_gimbal_yaw_feedback_debug_t s_yaw_feedback_debug;
 drv_motor_data_t s_pitch_feedback;
-/* Keil Watch：反馈帧计数、相对实测中心的偏差和模拟目标。 */
-static volatile uint32_t s_pitch_feedback_frames;
-static volatile int32_t s_pitch_offset_count;
-static uint8_t s_pitch_target_initialized;
-static float s_pitch_target_count;
+/* Keil Watch：Pitch 实测角和目标角，单位 rad。 */
+static float actual_rad = 0;
+static float pitch_target_rad = 0;
+static float target_Y = 0;  /* 单位 0.01° */
+static float yaw_target_rad = 0;
+
 static float s_pitch_current_output;
-//yaw
+static float s_pitch_vofa_data[PITCH_VOFA_CHANNEL_COUNT];
+static uint8_t s_pitch_vofa_frame[PITCH_VOFA_FRAME_SIZE];
 static drv_imu_t *app_gimbal_imu;
 static uint32_t s_gimbal_last_imu_tick;
-static volatile bool s_yaw_feedback_updated;
-float target_Y = 0;  /* 单位 0.01° */
-static bool s_yaw_target_initialized;
 static const float yaw_cdeg_per_count = 36000.0f / 65536.0f;
 
-static float normalize(int16_t ch)
+static volatile float pc_yaw_rad, pc_pitch_rad, pc_dpitch;
+static volatile bool target_received;
+static volatile bool feedback_ready;
+
+static float yaw_angle_rad(uint16_t count)
 {
-    return (float)(ch - DRV_DBUS_CHANNEL_CENTER) / (float)DRV_DBUS_CHANNEL_RANGE;
+    return lib_enc_conv((float)count - YAW_ZERO_COUNT, LIB_ENC16_TO_RAD);
 }
+
+static float pitch_angle_rad(uint16_t count)
+{
+    return lib_enc_conv((float)count - HERO_PITCH_CENTER_COUNT, LIB_ENC13_TO_RAD);
+}
+//小端接收y,p
+static float read_delta_rad(const uint8_t *bytes)
+{
+    const int16_t mrad = (int16_t)((uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8));
+    return (float)mrad / 1000.0f;
+}
+
+/* CAN1 RX 0x165。每帧只在接收时加一次增量，基准和正方向与 0x163 相同。 */
+static void gimbal_pc_delta_rx(uint32_t id, uint8_t *data, uint8_t len)
+{
+    const float dyaw = read_delta_rad(data);
+    const float dpitch = read_delta_rad(data + 2);
+    pc_yaw_rad = lib_clamp(yaw_angle_rad(s_yaw_feedback.angle) + dyaw,
+                               yaw_angle_rad(YAW_MIN_COUNT), yaw_angle_rad(YAW_MAX_COUNT));
+    pc_pitch_rad = lib_clamp(pitch_angle_rad(s_pitch_feedback.angle) + dpitch,
+                           pitch_angle_rad(HERO_PITCH_TOP_COUNT), pitch_angle_rad(HERO_PITCH_BOTTOM_COUNT));
+    pc_dpitch = dpitch;
+    target_received = true;
+}
+
 static void armored_gimbal_feedback(uint32_t std_id, uint8_t *data, uint8_t len)
 {
     switch (std_id) {
@@ -85,58 +111,78 @@ static void armored_gimbal_feedback(uint32_t std_id, uint8_t *data, uint8_t len)
         }
         break;
     case HERO_PITCH_FEEDBACK_ID:
-        if (len != 8U || data[0] >= 0x20U) break;
         drv_motor_solve_dji(data, &s_pitch_feedback);
-        s_pitch_offset_count = (int32_t)s_pitch_feedback.angle - (int32_t)HERO_PITCH_CENTER_COUNT;
-        ++s_pitch_feedback_frames;
+        if (!feedback_ready && s_yaw_feedback_debug.feedback_decoded) {
+            pitch_target_rad = pitch_angle_rad(s_pitch_feedback.angle);
+            yaw_target_rad = yaw_angle_rad(s_yaw_feedback.angle);
+            feedback_ready = true;
+        }
         break;
     default:
         break;
     }
 }
-
 static void armored_gimbal_axis_pid_init(void)
 {
-    //yaw
+    // yaw
     lib_pid_init(&s_yaw_pid.position_loop, 1, 0, 0,
                  0.0f, 0.0f, 0.0f, 0.0f, -1100.0f, 1100.0f, 110);
     lib_pid_init(&s_yaw_pid.speed_loop, 1, 0, 0.0f,
                  0.0f, 0.0f, 0.0f, 0.0f,
                  -2048, 2048, 216.0f);
-    //pitch
-    lib_pid_init(&s_pitch_pid.position_loop, 1, 0.03, 0,
-                 0.0f, 0.0f, 0.0f, 0.0f, -320.0f, 320.0f, 32);
-    lib_pid_init(&s_pitch_pid.speed_loop, 20, 0, 0.0f,
-                 0.0f, 0.0f, 0.0f, 0.0f,
-                 -16000, 16000, 1600);
+    lib_pid_init(&s_pitch_pid.position_loop,
+                 17000, 0, 200,
+                 -3000, 0.0f, 5000.0f, 5000.0f,
+                 DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX,
+                 1600.0f);
+}
+//pitch
+static void app_gimbal_pitch_vofa_collect(float actual_count, float actual_rad_s, float current)
+{
+    const lib_pid_t *pid = &s_pitch_pid.position_loop;
+    const float error_rad = pid->err;
+    const float gravity_ff = lib_clamp(pid->kff_g * cosf(actual_rad),-pid->max_ff_g, pid->max_ff_g);
+
+    s_pitch_vofa_data[0] = (float)HAL_GetTick();
+    s_pitch_vofa_data[3] = actual_count;
+    s_pitch_vofa_data[4] = actual_rad_s;
+    s_pitch_vofa_data[5] = pid->speed_lpf.out;
+    s_pitch_vofa_data[6] = error_rad;
+    s_pitch_vofa_data[7] = pid->kp * error_rad;
+    s_pitch_vofa_data[8] = -pid->kd * pid->speed_lpf.out;
+    s_pitch_vofa_data[9] = pid->ki * pid->integral;
+    s_pitch_vofa_data[10] = gravity_ff;
+    s_pitch_vofa_data[12] = current;
+    s_pitch_vofa_data[14] = (float)s_pitch_feedback.current;
 }
 
-
-static void app_pitch_soft_limit_calculation(uint16_t channel, float actual_count, float actual_rad_s)
+static void app_gimbal_pitch_vofa_send(void)
 {
-    if (!s_pitch_target_initialized) {
-        s_pitch_target_count = actual_count;
-        s_pitch_target_initialized = 1U;
+    static const uint8_t tail[4] = {0x00U, 0x00U, 0x80U, 0x7fU};
+    memcpy(s_pitch_vofa_frame, s_pitch_vofa_data, sizeof(s_pitch_vofa_data));
+    memcpy(s_pitch_vofa_frame + sizeof(s_pitch_vofa_data), tail, sizeof(tail));
+    (void)bsp_uart_tx(&huart6, s_pitch_vofa_frame, (uint16_t)sizeof(s_pitch_vofa_frame));
+}
+
+/* 输入目标角度（rad），返回经过软限位处理的电流指令。 */
+static float app_pitch_calc_current(float target_angle_rad)
+{
+    const float actual_count = (float)s_pitch_feedback.angle;
+    const float actual_rad_s = lib_rpm_to_rad_s((float)s_pitch_feedback.speed);
+    actual_rad = pitch_angle_rad(s_pitch_feedback.angle);
+    float current = lib_pid_pos_calc(&s_pitch_pid.position_loop, target_angle_rad, actual_rad,
+                                     cosf(actual_rad), 0, actual_rad_s, GIMBAL_CTRL_DT);
+    app_gimbal_pitch_vofa_collect(actual_count, actual_rad_s, current);
+    /* 靠近限位时线性削减朝外电流，保留朝内恢复能力。 */
+    if (current > 0.0f && actual_count > HERO_PITCH_BOTTOM_COUNT - PITCH_SOFT_ZONE_COUNT) {
+        current *= lib_clamp((HERO_PITCH_BOTTOM_COUNT - actual_count) / PITCH_SOFT_ZONE_COUNT, 0.0f, 1.0f);
+        s_pitch_pid.position_loop.integral = 0.0f;
+    } else if (current < 0.0f && actual_count < HERO_PITCH_TOP_COUNT + PITCH_SOFT_ZONE_COUNT) {
+        current *= lib_clamp((actual_count - HERO_PITCH_TOP_COUNT) / PITCH_SOFT_ZONE_COUNT, 0.0f, 1.0f);
+        s_pitch_pid.position_loop.integral = 0.0f;
     }
-    const float centered = (float)channel - DRV_DBUS_CHANNEL_CENTER;
-    const float stick = fabsf(centered) <= 5.0f ? 0.0f : lib_clamp(centered / DRV_DBUS_CHANNEL_RANGE, -1.0f, 1.0f);
-
-    s_pitch_target_count = lib_clamp(
-        s_pitch_target_count - stick * PITCH_SOFT_TARGET_RATE_CPS * GIMBAL_CTRL_DT,
-        PITCH_SOFT_MIN_COUNT, PITCH_SOFT_MAX_COUNT);
-
-    const float positive_limit_rad_s = s_pitch_pid.position_loop.max_out * lib_clamp(
-        (PITCH_SOFT_MAX_COUNT - actual_count) / PITCH_SOFT_ZONE_COUNT,0.0f, 1.0f);
-    const float negative_limit_rad_s = s_pitch_pid.position_loop.min_out * lib_clamp(
-        (actual_count - PITCH_SOFT_MIN_COUNT) / PITCH_SOFT_ZONE_COUNT,0.0f, 1.0f);
-
-    /* 到位时仅将位置环误差置零，保留摇杆累积目标和速度环制动。 */
-    const bool at_target = fabsf(s_pitch_target_count - actual_count) <= HERO_PITCH_POSITION_DEADBAND_COUNT;
-    const float position_target = at_target ? actual_count : s_pitch_target_count;
-    const float position_rad_s = lib_pid_calc(&s_pitch_pid.position_loop, position_target, actual_count, GIMBAL_CTRL_DT);
-    const float target_rad_s = lib_clamp(position_rad_s, negative_limit_rad_s, positive_limit_rad_s);
-
-    s_pitch_current_output = lib_pid_calc(&s_pitch_pid.speed_loop, target_rad_s, actual_rad_s, GIMBAL_CTRL_DT);
+    s_pitch_pid.position_loop.out = current;
+    return current;
 }
 
 static void app_gimbal_pitch_send(int16_t current)
@@ -146,44 +192,22 @@ static void app_gimbal_pitch_send(int16_t current)
     bsp_can_tx(&hcan2, PITCH_CURRENT_CAN_ID, frame);
 }
 
-static void app_gimbal_pitch_ctrl(const drv_dbus_data_t *dbus)
+static void app_gimbal_pitch_ctrl(float target_angle_rad)
 {
-    if (dbus == NULL) {
-        app_gimbal_pitch_send(0);
-        return;
-    }
-    app_pitch_soft_limit_calculation(dbus->rc.ch[3], (float)s_pitch_feedback.angle,
-                                     lib_rpm_to_rad_s((float)s_pitch_feedback.speed));
+    s_pitch_vofa_data[2] = HERO_PITCH_CENTER_COUNT + lib_enc_conv(target_angle_rad, LIB_RAD_TO_ENC13);
+    s_pitch_current_output = app_pitch_calc_current(target_angle_rad);
     const float current = lib_clamp(s_pitch_current_output,
         DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX);
+    s_pitch_vofa_data[13] = (float)(int16_t)current;
     app_gimbal_pitch_send((int16_t)current);
 }
 
-static void app_yaw_calculation(uint16_t channel, float actual_cdeg)
-{
-    if (!s_yaw_target_initialized) {
-        target_Y = actual_cdeg;
-        s_yaw_target_initialized = true;
-    }
-    /* 摇杆反向，死区为 5 个通道计数。a 为满杆每周期增量（度）。 */
-    if (fabsf((float)channel - DRV_DBUS_CHANNEL_CENTER) > 5.0f) {
-        target_Y -= normalize((int16_t)channel) * a * 100.0f;
-    }
-    target_Y = lib_clamp(target_Y, YAW_MIN_COUNT * yaw_cdeg_per_count,
-                         YAW_MAX_COUNT * yaw_cdeg_per_count);
-}
-
-static void app_gimbal_yaw_ctrl(const drv_dbus_data_t *dbus)
+static void app_gimbal_yaw_ctrl(float target_angle_rad)
 {
     uint8_t frame[8];
-    if (dbus == NULL || s_yaw_feedback_debug.feedback_decoded == 0U) {
-        s_yaw_target_initialized = false;
-        drv_motor_set_lk(frame, 0);
-        bsp_can_tx(&hcan2, HERO_YAW_QUERY_CAN_ID, frame);
-        return;
-    }
+    /* 保留原 Yaw 位置环使用的绝对编码器角度和 0.01° 单位。 */
+    target_Y = (YAW_ZERO_COUNT + lib_enc_conv(target_angle_rad, LIB_RAD_TO_ENC16)) * yaw_cdeg_per_count;
     const float actual_cdeg = (float)s_yaw_feedback.angle * yaw_cdeg_per_count;
-    app_yaw_calculation(dbus->rc.ch[0], actual_cdeg);
 
     const float target_speed = lib_pid_calc(&s_yaw_pid.position_loop,
         target_Y, actual_cdeg, GIMBAL_CTRL_DT);
@@ -197,6 +221,9 @@ static void app_gimbal_yaw_ctrl(const drv_dbus_data_t *dbus)
 void app_armored_gimbal_yaw_home(void)
 {
     armored_gimbal_axis_pid_init();
+    s_yaw_feedback_debug.home_first_feedback_ms = 0U;
+    s_yaw_feedback_debug.home_elapsed_ms = 0U;
+    s_yaw_feedback_debug.home_settled = false;
     bsp_can_rx_reg(&hcan2, HERO_YAW_FEEDBACK_ID, armored_gimbal_feedback);
 
     uint8_t frame[8];
@@ -210,15 +237,14 @@ void app_armored_gimbal_yaw_home(void)
     uint32_t sequence = s_yaw_feedback_debug.feedback_decoded;
     uint8_t settled_frames = 0U;
 
-    while (settled_frames < YAW_HOME_SETTLED_FRAMES &&
-           HAL_GetTick() - start < YAW_HOME_TIMEOUT_MS &&
+    while (HAL_GetTick() - start < YAW_HOME_TIMEOUT_MS &&
            HAL_GetTick() - last_feedback < feedback_timeout_ms) {
         const uint32_t cycle_start = HAL_GetTick();
         /* 与正常 Yaw 同步：周期中点查询，周期末读取中断反馈并发送电流。 */
-        while (HAL_GetTick() - cycle_start < YAW_HOME_PERIOD_MS / 2U) {}
+        while (HAL_GetTick() - cycle_start < GIMBAL_CTRL_PERIOD_TICKS / 2U) {}
         drv_motor_get_lk(frame);
         bsp_can_tx(&hcan2, HERO_YAW_QUERY_CAN_ID, frame);
-        while (HAL_GetTick() - cycle_start < YAW_HOME_PERIOD_MS) {}
+        while (HAL_GetTick() - cycle_start < GIMBAL_CTRL_PERIOD_TICKS) {}
 
         /* 序号与电机数据取自同一帧，跨周期到达的反馈也只处理一次。 */
         const uint32_t irq_state = __get_PRIMASK();
@@ -234,12 +260,20 @@ void app_armored_gimbal_yaw_home(void)
         }
         sequence = received;
         last_feedback = HAL_GetTick();
+        if (s_yaw_feedback_debug.home_first_feedback_ms == 0U)
+            s_yaw_feedback_debug.home_first_feedback_ms = last_feedback - start;
         feedback_timeout_ms = YAW_HOME_FEEDBACK_TIMEOUT_MS;
         const float actual_cdeg = (float)feedback.angle * cdeg_per_count;
-        const bool settled = fabsf(target_cdeg - actual_cdeg) <= YAW_HOME_TOLERANCE_DEG * 100.0f &&
-                             feedback.speed == 0;
-        settled_frames = settled ? settled_frames + 1U : 0U;
-
+        if (fabsf(target_cdeg - actual_cdeg) <= YAW_HOME_TOLERANCE_DEG * 100.0f &&feedback.speed == 0) {
+            if (++settled_frames >= YAW_HOME_SETTLED_FRAMES) {
+                s_yaw_feedback_debug.home_settled = true;
+                break;
+            }
+            drv_motor_set_lk(frame, 0);
+            bsp_can_tx(&hcan2, HERO_YAW_QUERY_CAN_ID, frame);
+            continue;
+        }
+        settled_frames = 0U;
         const float target_speed = lib_pid_calc(&s_yaw_pid.position_loop,
             target_cdeg, actual_cdeg, GIMBAL_CTRL_DT);
         const float output = lib_pid_calc(&s_yaw_pid.speed_loop,
@@ -248,11 +282,12 @@ void app_armored_gimbal_yaw_home(void)
         const float current = lib_clamp(output, -YAW_HOME_CURRENT_LIMIT, YAW_HOME_CURRENT_LIMIT);
         const bool outward = (feedback.angle <= YAW_MIN_COUNT && current < 0) ||
                              (feedback.angle >= YAW_MAX_COUNT && current > 0);
-        drv_motor_set_lk(frame, settled || outward ? 0 : (int16_t)current);
+        drv_motor_set_lk(frame, outward ? 0 : (int16_t)current);
         bsp_can_tx(&hcan2, HERO_YAW_QUERY_CAN_ID, frame);
     }
     drv_motor_set_lk(frame, 0);
     bsp_can_tx(&hcan2, HERO_YAW_QUERY_CAN_ID, frame);
+    s_yaw_feedback_debug.home_elapsed_ms = HAL_GetTick() - start;
 }
 
 static void armored_gimbal_update_imu(void)
@@ -271,18 +306,29 @@ static void armored_gimbal_update_imu(void)
     }
 }
 
+/* CAN1 小端 float32：0..3 Yaw、4..7 Pitch，均为相对各自机械零点的弧度。 */
+static void app_gimbal_angle_feedback_send(void)
+{
+    const float yaw_rad = yaw_angle_rad(s_yaw_feedback.angle);
+    const float pitch_rad = pitch_angle_rad(s_pitch_feedback.angle);
+    uint8_t frame[8];
+    memcpy(frame, &yaw_rad, sizeof(yaw_rad));
+    memcpy(frame + 4, &pitch_rad, sizeof(pitch_rad));
+    (void)bsp_can_tx(&hcan1, HERO_ANGLE_FEEDBACK_CAN_ID, frame);
+}
+
 void app_armored_gimbal_init(drv_imu_t *imu_data)
 {
     app_gimbal_imu = imu_data;
     s_gimbal_last_imu_tick = HAL_GetTick();
     armored_gimbal_axis_pid_init();
-    //pitch
-    s_yaw_target_initialized = false;
-    s_pitch_feedback_frames = 0U;
-    s_pitch_target_initialized = 0U;
+    feedback_ready = false;
+    target_received = false;
     s_pitch_current_output = 0.0f;
-    bsp_can_rx_reg(&hcan2, HERO_YAW_FEEDBACK_ID, armored_gimbal_feedback);
+    memset(s_pitch_vofa_data, 0, sizeof(s_pitch_vofa_data));
+    bsp_can_rx_reg(&hcan2, HERO_YAW_FEEDBACK_ID , armored_gimbal_feedback);
     bsp_can_rx_reg(&hcan2, HERO_PITCH_FEEDBACK_ID, armored_gimbal_feedback);
+    bsp_can_rx_reg(&hcan1, HERO_ANGLE_DELTA_CAN_ID, gimbal_pc_delta_rx);
     app_gimbal_pitch_send(0);
 }
 static void armored_gimbal_yaw_poll_feedback(void)
@@ -294,6 +340,37 @@ static void armored_gimbal_yaw_poll_feedback(void)
     } else {
         s_yaw_feedback_debug.query_failed++;
     }
+}
+
+/* S1 上档，左摇杆左右控制 Yaw、上下控制 Pitch，回中保持目标角。 */
+static void gimbal_dbus_target(const drv_dbus_data_t *dbus)
+{
+    target_received = false;
+    const float x = (float)dbus->rc.ch[2] - DRV_DBUS_CHANNEL_CENTER;
+    const float y = (float)dbus->rc.ch[3] - DRV_DBUS_CHANNEL_CENTER;
+    const float yaw = fabsf(x) <= 5.0f ? 0.0f : x / DRV_DBUS_CHANNEL_RANGE;
+    const float pitch = fabsf(y) <= 3.0f ? 0.0f : y / DRV_DBUS_CHANNEL_RANGE;
+    yaw_target_rad = lib_clamp(yaw_target_rad - yaw * (175.0f * LIB_PI / 180.0f) * GIMBAL_CTRL_DT,
+                               yaw_angle_rad(YAW_MIN_COUNT), yaw_angle_rad(YAW_MAX_COUNT));
+
+    /* Pitch 接近上下限时按剩余行程减速。 */
+    const float count = HERO_PITCH_CENTER_COUNT + lib_enc_conv(pitch_target_rad, LIB_RAD_TO_ENC13);
+    const float remaining = pitch < 0.0f ? HERO_PITCH_BOTTOM_COUNT - count : count - HERO_PITCH_TOP_COUNT;
+    const float rate = fminf(3500.0f, sqrtf(20000.0f * fmaxf(remaining, 0.0f)));
+    const float dpitch = lib_enc_conv(-pitch * rate * GIMBAL_CTRL_DT, LIB_ENC13_TO_RAD);
+    pitch_target_rad = lib_clamp(pitch_target_rad + dpitch, pitch_angle_rad(HERO_PITCH_TOP_COUNT),
+                           pitch_angle_rad(HERO_PITCH_BOTTOM_COUNT));
+    s_pitch_vofa_data[1] = dpitch;
+}
+
+/* 0x165 每帧只更新一次目标，帧间保持。 */
+static void gimbal_pc_target(void)
+{
+    if (!target_received) return;
+    yaw_target_rad = pc_yaw_rad;
+    pitch_target_rad = pc_pitch_rad;
+    s_pitch_vofa_data[1] = pc_dpitch;
+    target_received = false;
 }
 
 void app_armored_gimbal_ctrl_1khz(void)
@@ -309,8 +386,21 @@ void app_armored_gimbal_ctrl_1khz(void)
         return;
     }
     ticks = 0U;
+    app_gimbal_angle_feedback_send();
     const drv_dbus_data_t *dbus = drv_dbus_port_get_data();
-    app_gimbal_yaw_ctrl(dbus);
-    app_gimbal_pitch_ctrl(dbus);
+    if (!feedback_ready || dbus == NULL) return;
+    if (dbus->rc.s1 == DRV_DBUS_SWITCH_UP) {
+        gimbal_dbus_target(dbus);
+    } else {
+        gimbal_pc_target();
+    }
+    app_gimbal_yaw_ctrl(yaw_target_rad);
+    app_gimbal_pitch_ctrl(pitch_target_rad);
+    //vofa
+    static uint8_t pitch_vofa_divider;
+    if (++pitch_vofa_divider >= 2U) {
+        pitch_vofa_divider = 0U;
+        app_gimbal_pitch_vofa_send();
+    }
 }
 
