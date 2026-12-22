@@ -3,7 +3,7 @@
 //
 
 #include "chassis.h"
-#include "Navigation_cfg.h"
+#include "Config/navigation/navigation_cfg.h"
 #include "bsp_can.h"
 #include "Lib/Lib_math/lib_math.h"
 
