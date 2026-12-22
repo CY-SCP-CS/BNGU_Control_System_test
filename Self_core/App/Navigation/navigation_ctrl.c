@@ -6,7 +6,7 @@
 #include "Drv/Drv_dbus/drv_dbus.h"
 #include "Drv/Drv_game_controller/drv_game_controller.h"
 #include "Lib/Lib_math/lib_math.h"
-#include "Navigation_cfg.h"
+#include "Config/navigation/navigation_cfg.h"
 #include <math.h>
 
 #define NAV_GAME_CONTROLLER_DEADZONE 0.1f
