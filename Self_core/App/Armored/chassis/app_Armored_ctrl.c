@@ -10,7 +10,7 @@
 #include "Drv/Drv_power_measure/drv_power_measure.h"
 #include "App/Armored/chassis/app_Armored_joint.h"
 #include "App/Armored/chassis/app_Armored_mecanum.h"
-#include "App/Armored/Armored_cfg.h"
+#include "Config/armored/armored_cfg.h"
 #include "App/Armored/chassis/app_Armored_super_cap.h"
 #include "App/Armored/chassis/app_Armored_keymap.h"
 #include "Bsp/bsp_tim.h"
