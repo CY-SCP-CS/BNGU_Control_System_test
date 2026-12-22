@@ -6,22 +6,78 @@
             "hidden": true,
             "generator": "Ninja",
             "binaryDir": "${sourceDir}/build/${presetName}",
-		    "toolchainFile": "${sourceDir}/cmake/gcc-arm-none-eabi.cmake",
-            "cacheVariables": {
-            }
+            "toolchainFile": "${sourceDir}/cmake/gcc-arm-none-eabi.cmake"
         },
         {
             "name": "Debug",
             "inherits": "default",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Debug"
+                "CMAKE_BUILD_TYPE": "Debug",
+                "BNGU_TARGET": ""
             }
         },
         {
             "name": "Release",
             "inherits": "default",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Release"
+                "CMAKE_BUILD_TYPE": "Release",
+                "BNGU_TARGET": ""
+            }
+        },
+        {
+            "name": "SENTRY_Chassis_Debug",
+            "inherits": "Debug",
+            "cacheVariables": {
+                "BNGU_TARGET": "SENTRY_Chassis"
+            }
+        },
+        {
+            "name": "SENTRY_Chassis_Release",
+            "inherits": "Release",
+            "cacheVariables": {
+                "BNGU_TARGET": "SENTRY_Chassis"
+            }
+        },
+        {
+            "name": "SENTRY_Gimbal_Debug",
+            "inherits": "Debug",
+            "cacheVariables": {
+                "BNGU_TARGET": "SENTRY_Gimbal"
+            }
+        },
+        {
+            "name": "SENTRY_Gimbal_Release",
+            "inherits": "Release",
+            "cacheVariables": {
+                "BNGU_TARGET": "SENTRY_Gimbal"
+            }
+        },
+        {
+            "name": "ARMORED_Chassis_Debug",
+            "inherits": "Debug",
+            "cacheVariables": {
+                "BNGU_TARGET": "ARMORED_Chassis"
+            }
+        },
+        {
+            "name": "ARMORED_Chassis_Release",
+            "inherits": "Release",
+            "cacheVariables": {
+                "BNGU_TARGET": "ARMORED_Chassis"
+            }
+        },
+        {
+            "name": "NAVIGATION_Chassis_Debug",
+            "inherits": "Debug",
+            "cacheVariables": {
+                "BNGU_TARGET": "NAVIGATION_Chassis"
+            }
+        },
+        {
+            "name": "NAVIGATION_Chassis_Release",
+            "inherits": "Release",
+            "cacheVariables": {
+                "BNGU_TARGET": "NAVIGATION_Chassis"
             }
         }
     ],
@@ -33,6 +89,38 @@
         {
             "name": "Release",
             "configurePreset": "Release"
+        },
+        {
+            "name": "SENTRY_Chassis_Debug",
+            "configurePreset": "SENTRY_Chassis_Debug"
+        },
+        {
+            "name": "SENTRY_Chassis_Release",
+            "configurePreset": "SENTRY_Chassis_Release"
+        },
+        {
+            "name": "SENTRY_Gimbal_Debug",
+            "configurePreset": "SENTRY_Gimbal_Debug"
+        },
+        {
+            "name": "SENTRY_Gimbal_Release",
+            "configurePreset": "SENTRY_Gimbal_Release"
+        },
+        {
+            "name": "ARMORED_Chassis_Debug",
+            "configurePreset": "ARMORED_Chassis_Debug"
+        },
+        {
+            "name": "ARMORED_Chassis_Release",
+            "configurePreset": "ARMORED_Chassis_Release"
+        },
+        {
+            "name": "NAVIGATION_Chassis_Debug",
+            "configurePreset": "NAVIGATION_Chassis_Debug"
+        },
+        {
+            "name": "NAVIGATION_Chassis_Release",
+            "configurePreset": "NAVIGATION_Chassis_Release"
         }
     ]
 }
