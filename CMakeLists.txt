@@ -177,10 +177,30 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core
 )
 
-# Add project symbols (macros)
-target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user defined symbols
-)
+# 车型预设与 Keil Target 同名。通用 Debug/Release 沿用 project_cfg.h 的默认值。
+set(BNGU_TARGET "" CACHE STRING "Keil 对应的车型和板型")
+set_property(CACHE BNGU_TARGET PROPERTY STRINGS "" SENTRY_Chassis SENTRY_Gimbal ARMORED_Chassis NAVIGATION_Chassis)
+if(BNGU_TARGET STREQUAL "")
+    message(STATUS "BNGU target: project_cfg.h / external definitions")
+else()
+    if(BNGU_TARGET STREQUAL "SENTRY_Chassis")
+        set(board 0)
+        set(robot 2)
+    elseif(BNGU_TARGET STREQUAL "SENTRY_Gimbal")
+        set(board 1)
+        set(robot 2)
+    elseif(BNGU_TARGET STREQUAL "ARMORED_Chassis")
+        set(board 0)
+        set(robot 0)
+    elseif(BNGU_TARGET STREQUAL "NAVIGATION_Chassis")
+        set(board 0)
+        set(robot 3)
+    else()
+        message(FATAL_ERROR "Unknown BNGU_TARGET '${BNGU_TARGET}'. See cmake --list-presets.")
+    endif()
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE CURRENT_BOARD=${board} CURRENT_ROBOT=${robot})
+    message(STATUS "BNGU target: ${BNGU_TARGET} (CURRENT_BOARD=${board}, CURRENT_ROBOT=${robot})")
+endif()
 
 # Remove wrong libob.a library dependency when using cpp files
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)

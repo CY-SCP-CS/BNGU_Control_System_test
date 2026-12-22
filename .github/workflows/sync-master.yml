@@ -1,0 +1,73 @@
+name: Sync master to long-lived branches
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: sync-master
+  cancel-in-progress: false
+
+jobs:
+  propose:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # 仅调用 GitHub API，不检出或执行各开发分支上的代码。
+      - name: 为缺少 master 提交的分支创建同步 PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          branches=(framework {sentry,armored,navigation}/{chassis,gimbal,integration})
+          failed=0
+          manual=0
+          for base in "${branches[@]}"; do
+            echo "Checking $base"
+            compare="${base//\//%2F}...master"
+            # 比较提交历史，保留分支独有的提交。已同步的分支无需提 PR。
+            if ! ahead=$(gh api "$repo/compare/$compare?per_page=1" --jq .ahead_by); then
+              echo "::error::无法比较 $base 与 master，请检查分支是否存在"
+              failed=1
+              continue
+            fi
+            if [[ "$ahead" == 0 ]]; then
+              echo "- $base 已同步" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            if ! url=$(gh api --method GET "$repo/pulls" -f state=open -f base="$base" \
+                -f head="$GITHUB_REPOSITORY_OWNER:master" --jq '.[0].html_url // empty'); then
+              echo "::error::无法查询 $base 的同步 PR"
+              failed=1
+              continue
+            fi
+            if [[ -z "$url" && "$manual" == 0 ]]; then
+              if ! url=$(gh api --method POST "$repo/pulls" -f base="$base" -f head=master -F draft=true \
+                  -f title="chore(sync): 将 master 同步到 $base" \
+                  -f body="将 master 的公共更新合入 $base。请检查差异，保留分支独有改动，使用 Create a merge commit 合并。若有冲突，请在目标分支侧解决，勿直接修改 master。" \
+                  --jq .html_url 2>&1); then
+                if [[ "$url" == *"not permitted to create or approve pull requests"* ]]; then
+                  echo "::warning::仓库禁止 Actions 创建 PR，本轮在摘要中提供手动创建链接"
+                  manual=1
+                else
+                  echo "::error::未能为 $base 创建 PR，请检查权限和分支状态"
+                  failed=1
+                fi
+                url=""
+              fi
+            fi
+            if [[ -n "$url" ]]; then
+              echo "- [$base]($url) 待同步 $ahead 个提交" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- $base 待同步 $ahead 个提交，[手动创建 PR]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$compare?expand=1)" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          exit "$failed"
