@@ -11,6 +11,7 @@ typedef struct {
     uint32_t since_us, last_us, elapsed_us, sequence, tx_drops;
     uint32_t auto_since_us;
     uint16_t lfsr[2];
+    uint16_t prbs_seed[2];
     uint8_t phase, axes, flags, initialized;
     uint8_t auto_step, auto_waiting;
     float reference_yaw, reference_pitch, previous_yaw, unwrapped_yaw;

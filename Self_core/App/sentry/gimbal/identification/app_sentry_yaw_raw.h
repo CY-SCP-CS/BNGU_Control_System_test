@@ -6,6 +6,7 @@
 #include "project_cfg.h"
 #define YAW_RAW_SIZE 28U
 #define YAW_RAW_ENCODER_SIZE 32U
+#define YAW_WINDOW_SIZE 96U
 typedef struct {
     uint32_t last_us, span_us;
     float sum[4], previous[4]; /* time integral of last applied u/excitation */

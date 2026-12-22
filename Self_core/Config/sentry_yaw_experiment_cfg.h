@@ -6,7 +6,7 @@
 #define SENTRY_UART1_TX_TEST_ENABLE 0U
 #endif
 
-// 辨识固件：CubeMX波特率 / 自动模式32字节整数包（含双编码器角度）/ 100 Hz。
+// 辨识固件：CubeMX波特率 / 动态自动模式v6为48字节整数包（兼容v4的32字节）/ 100 Hz。
 #ifndef SENTRY_YAW_FRICTION_ENABLE
 #define SENTRY_YAW_FRICTION_ENABLE 0U
 #endif
@@ -23,6 +23,50 @@
 #endif
 #ifndef SENTRY_YAW_ID_ENCODER_LOG_ENABLE
 #define SENTRY_YAW_ID_ENCODER_LOG_ENABLE SENTRY_YAW_FRICTION_ENABLE
+#endif
+/* v6 dynamic ID: encoders + raw gyro + feedback currents + per-source ages + pitch.
+ * 48 bytes at 100 Hz = 4800 B/s; CubeMX baud is unchanged. v4 remains selectable. */
+#ifndef SENTRY_YAW_ID_EXTENDED_LOG_ENABLE
+#define SENTRY_YAW_ID_EXTENDED_LOG_ENABLE (SENTRY_YAW_ID_RAW && SENTRY_YAW_ID_AUTO_ENABLE && SENTRY_YAW_ID_ENCODER_LOG_ENABLE && !SENTRY_YAW_FRICTION_ENABLE)
+#endif
+#if SENTRY_YAW_ID_EXTENDED_LOG_ENABLE && (!SENTRY_YAW_ID_RAW || !SENTRY_YAW_ID_AUTO_ENABLE || !SENTRY_YAW_ID_ENCODER_LOG_ENABLE || SENTRY_YAW_FRICTION_ENABLE)
+#error "Extended dynamic logging requires RAW/AUTO/encoders without friction mode"
+#endif
+/* Every window replaces one v6 packet with a 96-byte v7 packet. No extra TX
+ * per tick, no UART baud change. Other packets remain v6 at the log cadence. */
+#ifndef SENTRY_YAW_ID_WINDOW_LOG_ENABLE
+#define SENTRY_YAW_ID_WINDOW_LOG_ENABLE SENTRY_YAW_ID_EXTENDED_LOG_ENABLE
+#endif
+/* Passive recording leaves RC targets live and never schedules excitation. */
+#ifndef SENTRY_YAW_ID_PASSIVE_ENABLE
+#define SENTRY_YAW_ID_PASSIVE_ENABLE 0U
+#endif
+#if SENTRY_YAW_ID_PASSIVE_ENABLE && (!SENTRY_YAW_ID_ENABLE || !SENTRY_YAW_ID_WINDOW_LOG_ENABLE || SENTRY_YAW_FRICTION_ENABLE)
+#error "Passive integral logging requires dynamic ID/window transport without friction sweep"
+#endif
+#ifndef SENTRY_YAW_ID_WINDOW_MS
+#define SENTRY_YAW_ID_WINDOW_MS 50U
+#endif
+#ifndef SENTRY_YAW_CONTROL_REVIEW_LOG_ENABLE
+#define SENTRY_YAW_CONTROL_REVIEW_LOG_ENABLE 0U
+#endif
+#if SENTRY_YAW_CONTROL_REVIEW_LOG_ENABLE && (SENTRY_YAW_ID_ENABLE || SENTRY_UART1_TX_TEST_ENABLE || CURRENT_BOARD != BOARD_GIMBAL || CURRENT_ROBOT != ROBOT_SENTRY)
+#error "Control review logging requires normal sentry gimbal firmware"
+#endif
+/* Replay the same finite PRBS block with inverted sign: zero mean over a full
+ * pair. Defaults: 100 bits * 50 ms * 2 = 10 s, three pairs per 30 s run.
+ * Independent seeds are retained for both motors and the validation run. */
+#ifndef SENTRY_YAW_ID_BALANCED_PRBS
+#define SENTRY_YAW_ID_BALANCED_PRBS 1U
+#endif
+#ifndef SENTRY_YAW_ID_PRBS_HALF_BITS
+#define SENTRY_YAW_ID_PRBS_HALF_BITS 100U
+#endif
+#if SENTRY_YAW_ID_BALANCED_PRBS != 0 && SENTRY_YAW_ID_BALANCED_PRBS != 1
+#error "Balanced PRBS switch must be 0 or 1"
+#endif
+#if SENTRY_YAW_ID_PRBS_HALF_BITS < 31 || SENTRY_YAW_ID_PRBS_HALF_BITS > 1000
+#error "PRBS half block must contain 31..1000 bits"
 #endif
 #if SENTRY_YAW_FRICTION_ENABLE && (!SENTRY_YAW_ID_ENABLE || !SENTRY_YAW_ID_RAW || !SENTRY_YAW_ID_AUTO_ENABLE || !SENTRY_YAW_ID_ENCODER_LOG_ENABLE)
 #error "Friction mode requires ID, RAW, AUTO and encoder logging; disable FRICTION for legacy modes"
@@ -62,6 +106,12 @@
 #endif
 #if SENTRY_YAW_ID_LOG_PERIOD_MS < 5 || SENTRY_YAW_ID_LOG_PERIOD_MS > 20
 #error "Identification logging period must be 5..20 ms"
+#endif
+#if SENTRY_YAW_ID_WINDOW_LOG_ENABLE && (!SENTRY_YAW_ID_EXTENDED_LOG_ENABLE || SENTRY_YAW_ID_WINDOW_MS < 20 || SENTRY_YAW_ID_WINDOW_MS > 50 || SENTRY_YAW_ID_WINDOW_MS % SENTRY_YAW_ID_LOG_PERIOD_MS != 0)
+#error "Window logging requires v6 and a 20..50 ms window divisible by log period"
+#endif
+#if SENTRY_YAW_ID_WINDOW_LOG_ENABLE && SENTRY_YAW_ID_LOG_PERIOD_MS < 10
+#error "96-byte v7 requires at least 10 ms UART slot at 115200 baud"
 #endif
 #if SENTRY_YAW_ID_ENABLE && SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
 #error "Keep ESO disabled in identification firmware"

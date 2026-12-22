@@ -1143,7 +1143,6 @@
             </File>
           </Files>
         </Group>
-
         <Group>
           <GroupName>::CMSIS</GroupName>
         </Group>
@@ -1480,7 +1479,7 @@
             <v6WtE>0</v6WtE>
             <v6Rtti>0</v6Rtti>
             <VariousControls>
-              <MiscControls></MiscControls>
+              <MiscControls>-fno-fast-math -fno-finite-math-only</MiscControls>
               <Define>USE_HAL_DRIVER,STM32F407xx,CURRENT_BOARD=1,CURRENT_ROBOT=2</Define>
               <Undefine></Undefine>
               <IncludePath>../Core/Inc;../Drivers/STM32F4xx_HAL_Driver/Inc;../Drivers/STM32F4xx_HAL_Driver/Inc/Legacy;../Drivers/CMSIS/Device/ST/STM32F4xx/Include;../Drivers/CMSIS/Include;../Self_core/App/common/communication;../Self_core/App/common/system;../Self_core/App/sentry/chassis;../Self_core/App/sentry/gimbal;../Self_core/Bsp;../Self_core/Drv/Drv_buzzer;../Self_core/Drv/Drv_dbus;../Self_core/Drv/Drv_imu;../Self_core/Drv/Drv_led;../Self_core/Drv/Drv_motor;../Self_core/Drv/Drv_power_measure;../Self_core/Drv/Drv_vofa;../Self_core/Drv/Drv_referee;../Self_core/Lib/Lib_filter;../Self_core/Lib/Lib_math;../Self_core/Lib/Lib_pid;../Self_core/Lib/Lib_Typedef;../Self_core;../Self_core/App/sentry;../Self_core/App/Armored;../Self_core/App/Armored/chassis/ui_generated;../Self_core/Drv/Drv_mag;../Self_core/App/common/diagnostic;../Self_core/Drv/Drv_melody;../Self_core/Drv/Drv_super_cap</IncludePath>
@@ -2286,7 +2285,6 @@
             </File>
           </Files>
         </Group>
-
         <Group>
           <GroupName>::CMSIS</GroupName>
           <GroupOption>
@@ -3498,7 +3496,6 @@
             </File>
           </Files>
         </Group>
-
         <Group>
           <GroupName>::CMSIS</GroupName>
         </Group>
@@ -4641,7 +4638,6 @@
             </File>
           </Files>
         </Group>
-
         <Group>
           <GroupName>::CMSIS</GroupName>
         </Group>

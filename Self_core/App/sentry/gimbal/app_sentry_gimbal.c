@@ -1247,7 +1247,33 @@ static void gimbal_can1_tx(void)
 static void gimbal_vofa_send(void)
 {
 #if !SENTRY_YAW_ID_ENABLE && !SENTRY_UART1_TX_TEST_ENABLE
+#if SENTRY_YAW_CONTROL_REVIEW_LOG_ENABLE
+    static uint8_t review_divider;
+    if (++review_divider<4U) return;
+    review_divider=0U;
+    float small_angle=SENTRY_GIMBAL_S_YAW_DIR*lib_enc13_relative_rad(
+        s_motor_state.feedback[MOTOR_YAW_S].angle,SENTRY_GIMBAL_S_YAW_ZERO);
+    unsigned status=0x6000U|s_yaw_lq.active_algorithm
+        |((unsigned)s_yaw_lq.configured<<8)|((unsigned)s_yaw_lq.fault<<9)
+        |((unsigned)s_yaw_lq.saturated<<10);
+    float review_small_rate=SENTRY_GIMBAL_S_YAW_DIR*lib_rpm_to_rad_s(
+        (float)s_motor_state.feedback[MOTOR_YAW_S].speed);
+#if SENTRY_YAW_ALGORITHM != SENTRY_YAW_ALGO_PID
+    review_small_rate=s_yaw_small_rate_lpf.out;
+#endif
+    float review[16]={bsp_tim_get_tick_ms()*.001f,s_command_state.yaw_tar_angle,
+        s_pose.euler.yaw,small_angle,s_pose.yaw_rate,review_small_rate,
+        SENTRY_GIMBAL_L_YAW_DIR*s_motor_state.current[MOTOR_YAW_L],
+        SENTRY_GIMBAL_S_YAW_DIR*s_motor_state.current[MOTOR_YAW_S],(float)status};
 #if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+    review[9]=s_yaw_eso.estimate[4];review[10]=s_yaw_eso.estimate[5];
+    review[11]=s_yaw_eso.compensation[0];review[12]=s_yaw_eso.compensation[1];
+    review[13]=s_yaw_eso.innovation[0];review[14]=s_yaw_eso.innovation[1];
+    review[15]=(float)(s_yaw_eso.configured|(s_yaw_eso.active<<1)|(s_yaw_eso.fault<<2));
+#endif
+    (void)drv_vofa_port_send_n(review,16U);
+    return;
+#elif SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
     static uint8_t eso_log_divider;
     if (++eso_log_divider<4U) return; /* 50Hz, same load as normal yaw telemetry. */
     eso_log_divider=0U;
@@ -1291,6 +1317,8 @@ static void gimbal_vofa_send(void)
     data[7] = (float)s_motor_state.feedback[MOTOR_PITCH].current;
     data[8] = s_motor_state.pitch_cur_speed;
 #endif
+#if !SENTRY_YAW_CONTROL_REVIEW_LOG_ENABLE
     (void)drv_vofa_port_send(data);
+#endif
 #endif
 }

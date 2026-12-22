@@ -64,6 +64,8 @@ void app_sentry_yaw_id_auto(app_sentry_yaw_id_t *s, uint32_t now_us,
     if (s->phase == YAW_ID_ABORT) { s->auto_step=YAW_AUTO_ABORT; return; }
     s->lfsr[0]=seeds[s->auto_step-1U][0];
     s->lfsr[1]=seeds[s->auto_step-1U][1];
+    s->prbs_seed[0]=s->lfsr[0];
+    s->prbs_seed[1]=s->lfsr[1];
 }
 
 void app_sentry_yaw_id_command(app_sentry_yaw_id_t *s, uint8_t command,
@@ -91,6 +93,8 @@ void app_sentry_yaw_id_command(app_sentry_yaw_id_t *s, uint8_t command,
     /* Distinct maximal-length 16-bit PRBS states, reproducible exogenous inputs. */
     s->lfsr[0] = 0xACE1U;
     s->lfsr[1] = 0x1234U;
+    s->prbs_seed[0]=s->lfsr[0];
+    s->prbs_seed[1]=s->lfsr[1];
 }
 
 static float prbs(uint16_t *state, float amplitude)
@@ -141,8 +145,17 @@ void app_sentry_yaw_id_tick(app_sentry_yaw_id_t *s, uint32_t now_us,
     }
     /* Update at each configured hold boundary, using MCU elapsed time. */
     if (elapsed == 0U || elapsed/ID_HOLD_US != (elapsed-dt)/ID_HOLD_US) {
-        s->excitation[0] = (s->axes & 1U) ? prbs(&s->lfsr[0], SENTRY_YAW_ID_L_AMPLITUDE) : 0.0f;
-        s->excitation[1] = (s->axes & 2U) ? prbs(&s->lfsr[1], SENTRY_YAW_ID_S_AMPLITUDE) : 0.0f;
+        float polarity=1.0f;
+#if SENTRY_YAW_ID_BALANCED_PRBS
+        uint32_t chip=elapsed/ID_HOLD_US;
+        if (chip % SENTRY_YAW_ID_PRBS_HALF_BITS == 0U) {
+            s->lfsr[0]=s->prbs_seed[0];
+            s->lfsr[1]=s->prbs_seed[1];
+        }
+        if ((chip/SENTRY_YAW_ID_PRBS_HALF_BITS)&1U) polarity=-1.0f;
+#endif
+        s->excitation[0] = (s->axes & 1U) ? polarity*prbs(&s->lfsr[0], SENTRY_YAW_ID_L_AMPLITUDE) : 0.0f;
+        s->excitation[1] = (s->axes & 2U) ? polarity*prbs(&s->lfsr[1], SENTRY_YAW_ID_S_AMPLITUDE) : 0.0f;
     }
 }
 

@@ -8,6 +8,10 @@
 #include <string.h>
 app_sentry_yaw_id_t app_sentry_yaw_experiment_state;
 static app_sentry_yaw_raw_t s_yaw_raw;
+#if SENTRY_YAW_ID_WINDOW_LOG_ENABLE
+#include "app_sentry_yaw_window.h"
+static yaw_window_t s_yaw_window;
+#endif
 #if SENTRY_YAW_FRICTION_ENABLE
 #include "app_sentry_yaw_friction.h"
 volatile uint8_t sentry_yaw_friction_request;
@@ -17,6 +21,9 @@ void app_sentry_yaw_experiment_init(void)
 {
     memset(&app_sentry_yaw_experiment_state,0,sizeof(app_sentry_yaw_experiment_state));
     memset(&s_yaw_raw,0,sizeof(s_yaw_raw));
+#if SENTRY_YAW_ID_WINDOW_LOG_ENABLE
+    memset(&s_yaw_window,0,sizeof(s_yaw_window));
+#endif
 #if SENTRY_YAW_FRICTION_ENABLE
     memset(&s_yaw_friction,0,sizeof(s_yaw_friction));
     sentry_yaw_friction_request=0;
@@ -40,6 +47,11 @@ void app_sentry_yaw_experiment_prepare(const yaw_experiment_context_t *ctx,const
     yaw_friction_tick(&s_yaw_friction,&app_sentry_yaw_experiment_state,request,now_us,ready,
         (*ctx->pose).euler.yaw,(*ctx->pose).euler.pitch,large_angle,small_angle,(*ctx->pose).yaw_rate,small_rate);
     return;
+#endif
+#if SENTRY_YAW_ID_PASSIVE_ENABLE
+    app_sentry_yaw_id_tick(&app_sentry_yaw_experiment_state,now_us,ready,
+        (*ctx->pose).euler.yaw,small_angle,(*ctx->pose).yaw_rate,small_rate);
+    return; /* IDLE: no holding, no injection, ordinary RC targets remain active. */
 #endif
 #if SENTRY_YAW_ID_AUTO_ENABLE
     if (yaw_experiment_uart_take_id_command() == 'X')
@@ -102,8 +114,16 @@ void app_sentry_yaw_experiment_send(const yaw_experiment_context_t *ctx,uint8_t 
     uint8_t flags=(uint8_t)data[3];
     if (can_rejected) values[0]=s_yaw_raw.previous[0], values[1]=s_yaw_raw.previous[1];
     float age=fmaxf(data[18],fmaxf(data[19],data[20]));
+#if SENTRY_YAW_ID_WINDOW_LOG_ENABLE
+    float window_q[2]={SENTRY_GIMBAL_L_YAW_DIR*lib_enc13_relative_rad(
+        (*ctx->motor).feedback[MOTOR_YAW_L].angle,SENTRY_GIMBAL_L_YAW_ZERO),small_angle};
+    float window_v[2]={gyro.z-small_rate,small_rate};
+    yaw_window_update(&s_yaw_window,app_sentry_yaw_experiment_state.last_us,
+        (uint8_t)(app_sentry_yaw_experiment_state.phase|(app_sentry_yaw_experiment_state.auto_step<<3)),
+        flags,(uint8_t)fminf(age,255),window_q,window_v,values);
+#endif
 #if SENTRY_YAW_ID_AUTO_ENABLE && SENTRY_YAW_ID_ENCODER_LOG_ENABLE
-    uint8_t packet[SENTRY_YAW_FRICTION_ENABLE ? 48 : YAW_RAW_ENCODER_SIZE];
+    uint8_t packet[SENTRY_YAW_ID_WINDOW_LOG_ENABLE ? YAW_WINDOW_SIZE : ((SENTRY_YAW_FRICTION_ENABLE || SENTRY_YAW_ID_EXTENDED_LOG_ENABLE) ? 48 : YAW_RAW_ENCODER_SIZE)];
 #else
     uint8_t packet[YAW_RAW_SIZE];
 #endif
@@ -117,16 +137,21 @@ void app_sentry_yaw_experiment_send(const yaw_experiment_context_t *ctx,uint8_t 
     float large_angle=SENTRY_GIMBAL_L_YAW_DIR * lib_enc13_relative_rad(
         (*ctx->motor).feedback[MOTOR_YAW_L].angle,SENTRY_GIMBAL_L_YAW_ZERO);
     yaw_raw_append_encoders(packet,large_angle,small_angle);
-#if SENTRY_YAW_FRICTION_ENABLE
-    packet[2]=5;
+#if SENTRY_YAW_FRICTION_ENABLE || SENTRY_YAW_ID_EXTENDED_LOG_ENABLE
+    packet[2]=SENTRY_YAW_FRICTION_ENABLE ? 5U : 6U;
     yaw_raw_u16(packet+30,(uint16_t)yaw_raw_quantize(gyro.z*1000,packet+22));
     yaw_raw_u16(packet+32,(uint16_t)yaw_raw_quantize((*ctx->pose).yaw_rate*1000,packet+22));
     yaw_raw_u16(packet+34,(uint16_t)(int16_t)data[12]);
     yaw_raw_u16(packet+36,(uint16_t)(int16_t)data[13]);
     packet[38]=(uint8_t)fminf(data[18],255);packet[39]=(uint8_t)fminf(data[19],255);
     packet[40]=(uint8_t)fminf(data[20],255);
+#if SENTRY_YAW_FRICTION_ENABLE
     packet[41]=(uint8_t)(s_yaw_friction.part | (s_yaw_friction.fault<<4));
     yaw_raw_u16(packet+42,(uint16_t)yaw_raw_quantize(s_yaw_friction.command,packet+22));
+#else
+    packet[41]=0U; /* Reserved; v6 is a dynamic campaign, not a friction sweep. */
+    yaw_raw_u16(packet+42,0U);
+#endif
     yaw_raw_u16(packet+44,(uint16_t)yaw_raw_quantize((*ctx->pose).euler.pitch*1000,packet+22));
     yaw_raw_u16(packet+46,yaw_raw_crc(packet,46));
 #endif
@@ -134,7 +159,15 @@ void app_sentry_yaw_experiment_send(const yaw_experiment_context_t *ctx,uint8_t 
     yaw_raw_u16(packet+26,yaw_raw_crc(packet,26));
 #endif
 #endif
-    tx=yaw_experiment_uart_send_raw(packet,sizeof(packet));
+    uint16_t packet_size=sizeof(packet);
+#if SENTRY_YAW_ID_WINDOW_LOG_ENABLE
+    packet_size=48U;
+    if (s_yaw_window.ready) {
+        yaw_window_pack(&s_yaw_window,packet,window_q,window_v,values,flags,(uint8_t)fminf(age,255));
+        packet_size=YAW_WINDOW_SIZE;
+    }
+#endif
+    tx=yaw_experiment_uart_send_raw(packet,packet_size);
 #else
     tx=yaw_experiment_uart_send(data);
 #endif
