@@ -15,6 +15,12 @@
 #include "drv_imu.h"
 #include "app_sentry_common.h"
 #include "app_sentry_yaw_lq.h"
+#if SENTRY_YAW_KF_ENABLED
+#include "app_sentry_yaw_kf.h"
+#endif
+#if SENTRY_YAW_MPC_ENABLED
+#include "app_sentry_yaw_mpc.h"
+#endif
 #if SENTRY_YAW_ID_ENABLE
 #include "identification/app_sentry_yaw_id.h"
 #endif
@@ -166,6 +172,12 @@ typedef struct {
     app_sentry_gimbal_tx_stats_t chassis_tx;
     app_sentry_gimbal_pid_state_t pid;
     app_sentry_yaw_lq_state_t yaw_lq;
+#if SENTRY_YAW_KF_ENABLED
+    app_sentry_yaw_kf_t yaw_kf;
+#endif
+#if SENTRY_YAW_MPC_ENABLED
+    app_sentry_yaw_mpc_debug_t yaw_mpc;
+#endif
 #if SENTRY_YAW_ID_ENABLE
     app_sentry_yaw_id_t yaw_id;
 #endif

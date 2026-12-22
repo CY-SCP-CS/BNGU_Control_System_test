@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
+#include <string_view>
 
 extern "C" const app_sentry_yaw_eso_config_t *nominal_model(void);
 extern "C" const app_sentry_yaw_lq_config_t *baseline(void);
@@ -54,10 +55,10 @@ struct Model {
 
 struct Mpc {
     TinySolver *s = nullptr;
-    Mpc(const Model &m, int budget) {
+    Mpc(const Model &m, int budget, int period) {
         Matrix4d a = Matrix4d::Identity();
         InputMatrix b = InputMatrix::Zero();
-        for (int i=0; i<hold; ++i) {
+        for (int i=0; i<period; ++i) {
             b = m.a*b + m.b;
             a = m.a*a;
         }
@@ -91,8 +92,8 @@ Vector2d protect(Vector2d u, const Vector4d &x) {
 
 struct Case { double step, joint, speed; };
 
-void simulate(const Model &m, Case c, int period, int budget) {
-    auto solver = budget ? std::make_unique<Mpc>(m, budget) : nullptr;
+void simulate(const Model &m, Case c, int period, int budget, bool trace=false) {
+    auto solver = budget ? std::make_unique<Mpc>(m, budget, period) : nullptr;
     auto *s = solver ? solver->s : nullptr;
     Vector4d x(-c.step*rad, c.joint*rad, 0, c.speed);
     Vector2d cmd = Vector2d::Zero();
@@ -107,7 +108,12 @@ void simulate(const Model &m, Case c, int period, int budget) {
                 ++calls;
                 iterations += s->solution->iter;
                 worst = std::max(worst, s->solution->iter);
-                if (!status && s->solution->solved && s->solution->u.allFinite()) {
+                bool solved = !status && s->solution->solved && s->solution->u.allFinite();
+                if (trace) {
+                    std::printf("%.0f,%.0f,%.1f,%d,%d,%d,%d,%d\n", c.step, c.joint,
+                        c.speed, period, budget, ms, s->solution->iter, int(solved));
+                }
+                if (solved) {
                     cmd = limit*s->solution->u.col(0);
                     check(cmd.cwiseAbs().maxCoeff() <= limit + 1e-6);
                 } else {
@@ -122,8 +128,9 @@ void simulate(const Model &m, Case c, int period, int budget) {
         squared += x[0]*x[0];
         peak = std::max(peak, std::abs(x[1]));
     }
-    if (s) check(calls == duration/hold && calls > fallback && worst <= budget);
+    if (s) check(calls == duration/period && calls > fallback && worst <= budget);
     if (c.step == 0 && c.joint == 0) check(squared == 0 && peak_u == 0 && fallback == 0);
+    if (trace) return;
     std::printf("%.0f,%.0f,%.1f,%s,%d,%d,%.4f,%.4f,%.0f,%d,%d,%.2f,%d\n",
         c.step, c.joint, c.speed, s ? "TinyMPC+fallback" : "LQR",
         1000/period, budget, std::sqrt(squared/duration)/rad, peak/rad, peak_u,
@@ -131,13 +138,20 @@ void simulate(const Model &m, Case c, int period, int budget) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     // Upstream logs each solved step to cout. Keep stdout machine readable.
     std::cout.setstate(std::ios::failbit);
     Model model;
-    std::puts("step_deg,joint_deg,speed_rad_s,law,Hz,budget,rmse_deg,peak_joint_deg,peak_CAN,solves,fallback,mean_iter,max_iter");
+    bool trace = argc == 2 && std::string_view(argv[1]) == "--trace";
+    if (argc > 1 && !trace) return 2;
+    std::puts(trace ? "step_deg,joint_deg,speed_rad_s,period_ms,budget,release_ms,iterations,solved"
+                    : "step_deg,joint_deg,speed_rad_s,law,Hz,budget,rmse_deg,peak_joint_deg,peak_CAN,solves,fallback,mean_iter,max_iter");
     for (Case c : {Case{0,0,0}, Case{10,0,0}, Case{60,0,0}, Case{90,0,0},
                    Case{30,40,1}, Case{-30,-40,-1}, Case{30,44,2}}) {
+        if (trace) {
+            for (int period : {5,10}) simulate(model,c,period,20,true);
+            continue;
+        }
         simulate(model,c,1,0);
         for (int budget : {0,5,20,40}) simulate(model,c,hold,budget);
     }

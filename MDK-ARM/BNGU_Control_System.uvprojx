@@ -696,6 +696,16 @@
               <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_eso.c</FilePath>
             </File>
             <File>
+              <FileName>app_sentry_yaw_kf.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_kf.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_mpc.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_mpc.c</FilePath>
+            </File>
+            <File>
               <FileName>app_sentry_common.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\sentry\app_sentry_common.h</FilePath>
@@ -1836,6 +1846,16 @@
               <FileName>app_sentry_yaw_eso.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_eso.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_kf.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_kf.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_mpc.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_mpc.c</FilePath>
             </File>
             <File>
               <FileName>app_sentry_common.h</FileName>
@@ -3049,6 +3069,16 @@
               <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_eso.c</FilePath>
             </File>
             <File>
+              <FileName>app_sentry_yaw_kf.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_kf.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_mpc.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_mpc.c</FilePath>
+            </File>
+            <File>
               <FileName>app_sentry_common.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\sentry\app_sentry_common.h</FilePath>
@@ -4189,6 +4219,16 @@
               <FileName>app_sentry_yaw_eso.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_eso.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_kf.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_kf.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_sentry_yaw_mpc.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\sentry\gimbal\app_sentry_yaw_mpc.c</FilePath>
             </File>
             <File>
               <FileName>app_sentry_common.h</FileName>

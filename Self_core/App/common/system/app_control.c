@@ -127,6 +127,10 @@ void app_control_process(void)
         last_mag_poll_ms = now_ms;
         drv_mag_port_process();
     }
+#if SENTRY_YAW_MPC_ENABLED
+    /* 每次主循环仅推进一次迭代，TIM14 可随时抢占。 */
+    app_sentry_yaw_mpc_process();
+#endif
 #endif
 }
 

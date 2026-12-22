@@ -1,11 +1,14 @@
-/** 双 yaw 的离线 LQR/LQI 参数与调试状态；无需在 1 kHz 中求 Riccati 方程。 */
+/**
+ * @file    app_sentry_yaw_lq.h
+ * @brief   双 yaw 的离线 LQR/LQI 参数与 1 kHz 内环调试状态。
+ */
 #ifndef APP_SENTRY_YAW_LQ_H
 #define APP_SENTRY_YAW_LQ_H
 #include <stdint.h>
 
-/* x=[wrap(yaw-reference), small_joint_angle, large_ground_rate-rate_feedforward*reference_rate,
- *    small_joint_rate]; u=[large,small]，均为统一机械正方向的 CAN 指令单位。
- * z=integral([x0,x1])，LQI 使用 [x,z]，u=-K[x,z]。 */
+/* x=[视线角误差, 小关节角误差, 大轴对地速度-前馈系数*目标速度, 小关节速度]。
+ * 角度单位 rad，速度单位 rad/s。TinyMPC 接入时前两项扣除本次参考修正。
+ * u=[大轴, 小轴]，均为统一机械正方向的 CAN 指令单位，LQI 另积分前两项。 */
 typedef struct {
     float q_lqr[4][4];
     float q_lqi[6][6];
