@@ -30,12 +30,14 @@ static void test_ramp(void){
 #endif
  }
  int brake_steps=(int)ceilf(1000.f*a/SENTRY_CHASSIS_LINEAR_DECEL_MM_S2);
- for(int n=0;n<brake_steps;++n)app_sentry_velocity_ramp_update(&r,0,0,.001f); NEAR(r.x,0,.03f);
+ for(int n=0;n<brake_steps;++n) { app_sentry_velocity_ramp_update(&r,0,0,.001f); }
+ NEAR(r.x,0,.03f);
  r.x=a; for(int n=0;n<1000;++n)app_sentry_velocity_ramp_update(&r,-a,0,.001f);
 #if SENTRY_CHASSIS_RAMP_ENABLE
  NEAR(r.x,brake_steps>1000 ? a-SENTRY_CHASSIS_LINEAR_DECEL_MM_S2 : -a*(1.f-a/SENTRY_CHASSIS_LINEAR_DECEL_MM_S2),.03f);
 #endif
- for(int n=0;n<brake_steps;++n)app_sentry_velocity_ramp_update(&r,-a,0,.001f); NEAR(r.x,-a,.03f);
+ for(int n=0;n<brake_steps;++n) { app_sentry_velocity_ramp_update(&r,-a,0,.001f); }
+ NEAR(r.x,-a,.03f);
  r=(app_sentry_velocity_ramp_t){0};for(int n=0;n<1000;++n)app_sentry_velocity_ramp_update(&r,a,a,.001f);
 #if SENTRY_CHASSIS_RAMP_ENABLE
  NEAR(r.x,a*.70710678f,.1f);NEAR(r.y,a*.70710678f,.1f);
@@ -58,7 +60,8 @@ static void test_spin(void){
 static void test_can(void){
  dbus_present=0;app_gimbal_comm_init();test_yaw=0;app_gimbal_radar_cmd_t cmd={0};cmd.vx=1000;
  on_radar_cmd(APP_GIMBAL_CAN_ID_RADAR_SPEED,(uint8_t*)&cmd,8);
- for(int n=0;n<200;++n)app_gimbal_comm_process();NEAR(s_can_chassis_ramp.x,1000,.03f);
+ for(int n=0;n<200;++n) { app_gimbal_comm_process(); }
+ NEAR(s_can_chassis_ramp.x,1000,.03f);
  test_yaw=LIB_PI*.5f;app_gimbal_comm_process();int16_t x,y;memcpy(&x,test_last_can_frame,2);memcpy(&y,test_last_can_frame+2,2);
  float ex,ey;app_sentry_gimbal_velocity_to_chassis(1000,0,&ex,&ey);NEAR(x,ex,1);NEAR(y,ey,1);
  dbus_present=1;test_dbus.rc.s2=DRV_DBUS_SWITCH_UP;app_gimbal_comm_process();NEAR(s_can_chassis_ramp.x,0,0);NEAR(s_has_radar_command,0,0);dbus_present=0;

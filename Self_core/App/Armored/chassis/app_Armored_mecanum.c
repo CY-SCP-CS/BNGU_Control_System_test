@@ -2,7 +2,7 @@
 // Created by 33140 on 2026/10/26.
 //
 
-#include "App/Armored/Armored_cfg.h"
+#include "Config/armored/armored_cfg.h"
 #include "app_Armored_mecanum.h"
 #include "App/Armored/chassis/app_Armored_super_cap.h"
 #include "drv_motor.h"

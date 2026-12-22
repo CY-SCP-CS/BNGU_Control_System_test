@@ -1117,9 +1117,9 @@
               <FilePath>..\Self_core\App\Navigation\chassis.h</FilePath>
             </File>
             <File>
-              <FileName>Navigation_cfg.h</FileName>
+              <FileName>navigation_cfg.h</FileName>
               <FileType>5</FileType>
-              <FilePath>..\Self_core\App\Navigation\Navigation_cfg.h</FilePath>
+              <FilePath>..\Self_core\Config\navigation\navigation_cfg.h</FilePath>
             </File>
             <File>
               <FileName>navigation_ctrl.c</FileName>
@@ -2269,9 +2269,9 @@
               <FilePath>..\Self_core\App\Navigation\chassis.h</FilePath>
             </File>
             <File>
-              <FileName>Navigation_cfg.h</FileName>
+              <FileName>navigation_cfg.h</FileName>
               <FileType>5</FileType>
-              <FilePath>..\Self_core\App\Navigation\Navigation_cfg.h</FilePath>
+              <FilePath>..\Self_core\Config\navigation\navigation_cfg.h</FilePath>
             </File>
             <File>
               <FileName>navigation_ctrl.c</FileName>
@@ -3490,9 +3490,9 @@
               <FilePath>..\Self_core\App\Navigation\chassis.h</FilePath>
             </File>
             <File>
-              <FileName>Navigation_cfg.h</FileName>
+              <FileName>navigation_cfg.h</FileName>
               <FileType>5</FileType>
-              <FilePath>..\Self_core\App\Navigation\Navigation_cfg.h</FilePath>
+              <FilePath>..\Self_core\Config\navigation\navigation_cfg.h</FilePath>
             </File>
             <File>
               <FileName>navigation_ctrl.c</FileName>
@@ -4642,9 +4642,9 @@
               <FilePath>..\Self_core\App\Navigation\chassis.h</FilePath>
             </File>
             <File>
-              <FileName>Navigation_cfg.h</FileName>
+              <FileName>navigation_cfg.h</FileName>
               <FileType>5</FileType>
-              <FilePath>..\Self_core\App\Navigation\Navigation_cfg.h</FilePath>
+              <FilePath>..\Self_core\Config\navigation\navigation_cfg.h</FilePath>
             </File>
             <File>
               <FileName>navigation_ctrl.c</FileName>
