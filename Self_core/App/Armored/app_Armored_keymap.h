@@ -1,0 +1,28 @@
+//
+// Created by 33140 on 2026/12/3.
+//
+
+#ifndef BNGU_CONTROL_SYSTEM_APP_ARMORED_KEYMAP_H
+#define BNGU_CONTROL_SYSTEM_APP_ARMORED_KEYMAP_H
+
+#include "app_Armored_cmd.h"
+#include "Drv/Drv_dbus/drv_dbus.h"
+
+/**
+ * @brief 将一帧 DBUS 快照映射为完整的整车命令（第一版）。
+ * @param dbus 驱动层已校验的只读快照，传入 NULL 时清空命令。
+ * @param out 待更新的命令实例，传入 NULL 时直接返回。
+ * @note valid 仅表示取得 DBUS 快照。S2 上挡或任一拨杆非法时请求停止，舵机保持原脉宽。
+ *       S2 中挡双舵机 500 μs，下挡 1500 μs。左杆始终控制车体系平移。
+ *       S1 上挡右杆控制伸缩和升降，底盘不旋转。中挡右杆控制云台，底盘跟随。
+ *       S1 下挡由总控合入小电脑的 wz、云台和龙门架命令，保留平移和舵机。
+ */
+void armored_keymap_dbus_update(const drv_dbus_data_t *dbus, armored_cmd_t *out);
+
+/**
+ * @brief 临时的按键读取，换成操作手意图
+ * @param out 接收操作手意图结构体
+ */
+void armored_keymap_read_cmd_tmp(armored_cmd_t *out);
+
+#endif // BNGU_CONTROL_SYSTEM_APP_ARMORED_KEYMAP_H

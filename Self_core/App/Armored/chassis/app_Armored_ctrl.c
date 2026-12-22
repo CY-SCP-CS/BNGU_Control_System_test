@@ -3,7 +3,7 @@
  * @brief   重装底盘状态机、目标生成及关节与麦轮协调控制。
  */
 #include "app_Armored_ctrl.h"
-#include "App/Armored/chassis/app_Armored_cmd.h"
+#include "../app_Armored_cmd.h"
 #include "drv_imu.h"
 #include "Drv/Drv_dbus/drv_dbus.h"
 #include "Drv/Drv_game_controller/drv_game_controller.h"
@@ -12,7 +12,7 @@
 #include "App/Armored/chassis/app_Armored_mecanum.h"
 #include "App/Armored/Armored_cfg.h"
 #include "App/Armored/chassis/app_Armored_super_cap.h"
-#include "App/Armored/chassis/app_Armored_keymap.h"
+#include "../app_Armored_keymap.h"
 #include "Bsp/bsp_tim.h"
 #include "Lib/Lib_math/lib_math.h"
 #include "drv_vofa.h"
@@ -107,6 +107,8 @@ typedef struct {
 
 /** 上层控制状态及公共目标。 */
 typedef struct {
+    armored_control_source_t source;      // 当前控制源
+
     armored_behavior_t behavior; // 当前执行 NORMAL 或 ACTION
 
     normal_mode_t normal_mode;   // NORMAL 的模式和子状态
@@ -728,8 +730,8 @@ void app_armored_ctrl_1khz_temp(void)
             (void)mecanum_stop();
         } else if (ARMORED_TEMP_WHEEL_SOURCE == ARMORED_TEMP_WHEEL_DBUS_KEYBROAD) {
             armored_keymap_read_cmd_tmp(&s_cmd);
-            s_ctrl.target_vx = s_cmd.vx;
-            s_ctrl.target_vy = s_cmd.vy;
+            s_ctrl.target_vx = s_cmd.chassis.vx;
+            s_ctrl.target_vy = s_cmd.chassis.vy;
             armored_speed_ramp_update(0.004f);
             mecanum_ctrl_body(s_ctrl.speed_ramp.vx, s_ctrl.speed_ramp.vy,0.0f,0.0f);
         }else {

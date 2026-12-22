@@ -29,7 +29,6 @@
 #include "App/Armored/chassis/app_Armored_ui.h"
 #include "App/Armored/chassis/app_Armored_ctrl.h"
 #include "App/Armored/chassis/app_Armored_super_cap.h"
-#include "App/Armored/gimbal/app_Armored_extension_ctrl.h"
 #include "App/Armored/gimbal/app_Armored_gimbal.h"
 #include "App/Navigation/navigation_ctrl.h"
 
@@ -70,7 +69,6 @@ static void app_init_gimbal_robot(void)
     app_gimbal_comm_init();
 
 #if CURRENT_ROBOT == ROBOT_HERO
-    app_armored_extension_init();
     app_armored_gimbal_init(&app_gimbal_imu);
     drv_servo_port_init();
 #elif CURRENT_ROBOT == ROBOT_INFANTRY
@@ -107,5 +105,9 @@ void app_init(void)
 #elif CURRENT_BOARD == BOARD_GIMBAL
     app_init_gimbal_robot();
 #endif /* CURRENT_BOARD */
+#if CURRENT_ROBOT == ROBOT_HERO
+    /* 回中和 IMU 初始化完成后再开始接收，避免缓存启动期间的旧命令。 */
+    app_armored_comm_init();
+#endif
     app_control_init_complete();
 }

@@ -1,27 +1,32 @@
 #include "drv_servo_port.h"
 
 #include "bsp_tim.h"
-#include "drv_dbus.h"
 #include "tim.h"
+
+#define SERVO_MIN_PULSE_US  500U
+#define SERVO_MAX_PULSE_US  1500U
+
+static uint16_t servo_clamp_pulse(uint16_t pulse_us)
+{
+    if (pulse_us < SERVO_MIN_PULSE_US) {
+        return SERVO_MIN_PULSE_US;
+    }
+    if (pulse_us > SERVO_MAX_PULSE_US) {
+        return SERVO_MAX_PULSE_US;
+    }
+    return pulse_us;
+}
+
 void drv_servo_port_init(void)
 {
-    /* TIM1 counts at 1 MHz, so the compare value is in microseconds. */
-    bsp_tim_pwm_set_compare(&htim1, TIM_CHANNEL_1, 500);
-    bsp_tim_pwm_set_compare(&htim1, TIM_CHANNEL_2, 500);
+    drv_servo_port_set_pulse(SERVO_MIN_PULSE_US, SERVO_MIN_PULSE_US);
     bsp_tim_pwm_start(&htim1, TIM_CHANNEL_1);
     bsp_tim_pwm_start(&htim1, TIM_CHANNEL_2);
 }
-void drv_servo_port_start(void)
+
+void drv_servo_port_set_pulse(uint16_t pulse1_us, uint16_t pulse2_us)
 {
-    const drv_dbus_data_t *dbus = drv_dbus_port_get_data();
-    if (dbus == NULL) {
-        return;
-    }
-    if (dbus->rc.s2 == DRV_DBUS_SWITCH_DOWN) {
-        bsp_tim_pwm_set_compare(&htim1, TIM_CHANNEL_1, 1500);
-        bsp_tim_pwm_set_compare(&htim1, TIM_CHANNEL_2, 1500);
-    }else if (dbus->rc.s2 == DRV_DBUS_SWITCH_MIDDLE) {
-        bsp_tim_pwm_set_compare(&htim1, TIM_CHANNEL_1, 500);
-        bsp_tim_pwm_set_compare(&htim1, TIM_CHANNEL_2, 500);
-    }
+    /* TIM1 计数频率为 1 MHz，比较值直接使用微秒数。 */
+    bsp_tim_pwm_set_compare(&htim1, TIM_CHANNEL_1, servo_clamp_pulse(pulse1_us));
+    bsp_tim_pwm_set_compare(&htim1, TIM_CHANNEL_2, servo_clamp_pulse(pulse2_us));
 }

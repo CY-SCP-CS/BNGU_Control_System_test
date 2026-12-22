@@ -5,31 +5,99 @@
 #include "App/Armored/gimbal/app_Armored_extension_ctrl.h"
 #include "App/Armored/Armored_cfg.h"
 #include "Bsp/bsp_can.h"
-#include "Drv/Drv_dbus/drv_dbus.h"
+#include "Drv/Drv_motor/drv_motor.h"
 #include "Lib/Lib_math/lib_math.h"
-#include "Drv/Drv_servo/drv_servo_port.h"
+#include "Lib/Lib_pid/lib_pid.h"
 
 #include <math.h>
 
-app_extension_motor_t motor_left = {.feedback_id = EXTENSION_MOTOR_L_FEEDBACK_ID};
-app_extension_motor_t motor_right = {.feedback_id = EXTENSION_MOTOR_R_FEEDBACK_ID};
 #define M3508_COUNTS_PER_REV 8192
+#define EXTENSION_CTRL_DT (EXTENSION_CTRL_PERIOD_MS * 0.001f)
+#define EXTENSION_MAX_ACCEL_RPM_S 2200.0f
 
-static const float max_speed_rpm = 1700;              // 电机转子转速上限，RPM
-static const float max_acceleration_rpm_per_s = 2200; // 电机转子加减速上限，RPM/s
-static bool s_gantry_dbus_target_initialized;
-static float s_gantry_dbus_target_count;
+typedef struct {
+    drv_motor_data_t motor_data;
+    int32_t position_count;
+    bool encoder_initialized;
+    lib_pid_t speed_loop;
+    lib_pid_t position_loop;
+    float tar_omega_speed;
+    int16_t send_current;
+} app_extension_motor_t;
 
-static void gantry_frame_pid_init(void)
+/* 快照中的位置已统一为伸出为正，速度保留电机反馈方向。 */
+typedef struct {
+    int32_t left_count;
+    int32_t right_count;
+    int16_t left_rpm;
+    int16_t right_rpm;
+} extension_feedback_t;
+
+typedef enum {
+    EXTENSION_STOPPED,
+    EXTENSION_RATE,
+    EXTENSION_POSITION
+} extension_mode_t;
+
+typedef struct {
+    extension_mode_t mode;
+    float reference_count;  // 限位后的公共目标，速度模式保留不足一个计数的增量。
+    float filtered_speed_diff_rad_s;
+    int32_t start_count;
+    int32_t goal_count;
+    double elapsed;
+    double duration;
+} extension_ctrl_t;
+
+static app_extension_motor_t motor_left;
+static app_extension_motor_t motor_right;
+static app_extension_motor_t motor_high_l;
+static app_extension_motor_t motor_high_r;
+static extension_ctrl_t s_extension;
+static extension_ctrl_t s_lift;
+
+/* 固定的轴配置与可重置的控制状态分开，停止一轴不会影响另一轴。 */
+typedef struct {
+    app_extension_motor_t *left;
+    app_extension_motor_t *right;
+    extension_ctrl_t *ctrl;
+    int32_t max_count;
+    uint8_t left_slot;
+    uint8_t right_slot;
+} gantry_axis_t;
+
+#define GANTRY_ID_IN_GROUP(id) ((id) >= 0x201U && (id) <= 0x204U)
+#if !GANTRY_ID_IN_GROUP(EXTENSION_MOTOR_L_FEEDBACK_ID) || !GANTRY_ID_IN_GROUP(EXTENSION_MOTOR_R_FEEDBACK_ID) || \
+    !GANTRY_ID_IN_GROUP(EXTENSION_MOTOR_HIGH_L_FEEDBACK_ID) || !GANTRY_ID_IN_GROUP(EXTENSION_MOTOR_HIGH_R_FEEDBACK_ID)
+#error "Gantry motor ID outside the M3508 0x200 current group"
+#endif
+
+static const gantry_axis_t s_flat_axis = {
+    &motor_left, &motor_right, &s_extension, EXTENSION_MAX_COUNT,
+    EXTENSION_MOTOR_L_FEEDBACK_ID - 0x201U, EXTENSION_MOTOR_R_FEEDBACK_ID - 0x201U
+};
+static const gantry_axis_t s_high_axis = {
+    &motor_high_l, &motor_high_r, &s_lift, LIFT_MAX_COUNT,
+    EXTENSION_MOTOR_HIGH_L_FEEDBACK_ID - 0x201U, EXTENSION_MOTOR_HIGH_R_FEEDBACK_ID - 0x201U
+};
+
+static uint8_t s_ticks;
+static volatile uint32_t s_can_tx_failures;  // Watch 记录 CAN2 提交失败的帧数。
+
+static void gantry_frame_pid_flat_init(app_extension_motor_t *motor)
 {
-    lib_pid_init(&motor_left.speed_loop, 0.5, 0.001, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+    lib_pid_init(&motor->speed_loop, 0.5f, 0.001f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                  DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, 216.0f);
-    lib_pid_init(&motor_left.position_loop, 0.5f, 0.01f, 0.1f, 0.0f, 0.0f, 0.0f, 0.0f,
+    lib_pid_init(&motor->position_loop, 0.5f, 0.01f, 0.1f, 0.0f, 0.0f, 0.0f, 0.0f,
                  -1638, 1638, 0.0f);
+}
 
-    lib_pid_init(&motor_right.speed_loop, 0.5, 0.001, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+/** 用升降架专用的 PID 参数初始化单台电机，左右电机各自保存位置环和速度环状态。 */
+static void gantry_frame_pid_lift_init(app_extension_motor_t *motor)
+{
+    lib_pid_init(&motor->speed_loop, 3.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                  DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, 216.0f);
-    lib_pid_init(&motor_right.position_loop, 0.5f, 0.01f, 0.1f, 0.0f, 0.0f, 0.0f, 0.0f,
+    lib_pid_init(&motor->position_loop, 1.0f, 0.0f, 0.011f, 0.0f, 0.0f, 0.0f, 0.0f,
                  -1638, 1638, 0.0f);
 }
 
@@ -50,18 +118,21 @@ static void gantry_frame_accumulate_encoder(app_extension_motor_t *motor,
         motor->position_count = 0;
     }
 }
-static void gantry_frame_send_current_group(uint32_t command_id, uint32_t first_feedback_id)
+
+static void gantry_pack_axis(uint8_t frame[8], const gantry_axis_t *axis)
 {
-    const uint32_t left_slot = EXTENSION_MOTOR_L_FEEDBACK_ID - first_feedback_id;
-    const uint32_t right_slot = EXTENSION_MOTOR_R_FEEDBACK_ID - first_feedback_id;
+    drv_motor_set_dji(frame, axis->left_slot, axis->left->send_current);
+    drv_motor_set_dji(frame, axis->right_slot, axis->right->send_current);
+}
+
+uint8_t gantry_frame_send_currents(void)
+{
     uint8_t frame[8] = {0};
-    if (left_slot < DRV_MOTOR_DJI_FRAME_MAX) {
-        drv_motor_set_dji(frame, (uint8_t)left_slot, motor_left.send_current);
-    }
-    if (right_slot < DRV_MOTOR_DJI_FRAME_MAX) {
-        drv_motor_set_dji(frame, (uint8_t)right_slot, motor_right.send_current);
-    }
-    bsp_can_tx(&hcan2, command_id, frame);
+    gantry_pack_axis(frame, &s_flat_axis);
+    gantry_pack_axis(frame, &s_high_axis);
+    const uint8_t status = bsp_can_tx(&hcan2, 0x200U, frame);
+    s_can_tx_failures += status;
+    return status;
 }
 
 /**
@@ -69,8 +140,9 @@ static void gantry_frame_send_current_group(uint32_t command_id, uint32_t first_
  * 只减慢沿指令方向领先的一侧，目标转速最低减到零。
  * 修正后的目标转速写入 tar_omega_speed，供速度环使用。
  */
-static void gantry_frame_update_synchronized_speed(int32_t left_target_count,
-                                                   int32_t right_target_count,
+static void gantry_frame_update_synchronized_speed(const gantry_axis_t *axis,
+                                                   int32_t reference_count,
+                                                   const extension_feedback_t *feedback,
                                                    float left_actual_rad_s,
                                                    float right_actual_rad_s,
                                                    float dt)
@@ -78,31 +150,31 @@ static void gantry_frame_update_synchronized_speed(int32_t left_target_count,
     const float sync_kp_rad_s_per_count = 0.02f;//位置纠偏
     const float sync_velocity_gain = 1;//速度纠偏
     const float speed_diff_filter_time_s = 0.012f;
-    const float nominal_speed_rad_s = lib_rpm_to_rad_s((float)max_speed_rpm);
+    const float nominal_speed_rad_s = lib_rpm_to_rad_s(EXTENSION_MAX_SPEED_RPM);
     const float max_correction_rad_s = 0.20f * nominal_speed_rad_s;
-    static float filtered_speed_diff_rad_s;
 
-    // 与传入的实际转速一致，位置和目标转速也以伸出方向为正。
-    const float left_count = -(float)motor_left.position_count;
-    const float right_count = (float)motor_right.position_count;
+    // 与传入的实际转速一致，位置和目标转速也以伸出或上升为正。
+    const float left_count = (float)feedback->left_count;
+    const float right_count = (float)feedback->right_count;
     float left_speed_rad_s = -lib_pid_calc(
-        &motor_left.position_loop,
-        (float)left_target_count,
-        (float)motor_left.position_count,
+        &axis->left->position_loop,
+        -(float)reference_count,
+        -left_count,
         dt);
     float right_speed_rad_s = lib_pid_calc(
-        &motor_right.position_loop,
-        (float)right_target_count,
-        (float)motor_right.position_count,
+        &axis->right->position_loop,
+        (float)reference_count,
+        right_count,
         dt);
 
     const float skew_count = left_count - right_count;
     const float speed_diff_rad_s = left_actual_rad_s - right_actual_rad_s;
     const float filter_weight = dt / (speed_diff_filter_time_s + dt);
-    filtered_speed_diff_rad_s += filter_weight * (speed_diff_rad_s - filtered_speed_diff_rad_s);
+    axis->ctrl->filtered_speed_diff_rad_s +=
+        filter_weight * (speed_diff_rad_s - axis->ctrl->filtered_speed_diff_rad_s);
     // 起步时用实际速度差提前纠偏，位置差继续用于修正累计偏差。
     const float correction_rad_s = lib_clamp(skew_count * sync_kp_rad_s_per_count +
-                                             filtered_speed_diff_rad_s * sync_velocity_gain,
+                                             axis->ctrl->filtered_speed_diff_rad_s * sync_velocity_gain,
                                              -max_correction_rad_s, max_correction_rad_s);
     // 当位置环要求的转速超出轨迹额定转速时，按该侧指令幅度放大纠偏。
     const float left_correction_rad_s = correction_rad_s *
@@ -117,8 +189,8 @@ static void gantry_frame_update_synchronized_speed(int32_t left_target_count,
         left_speed_rad_s -= lib_clamp(left_speed_rad_s, left_correction_rad_s, 0.0f);
         right_speed_rad_s -= lib_clamp(right_speed_rad_s, 0.0f, -right_correction_rad_s);
     }
-    motor_left.tar_omega_speed = -left_speed_rad_s;
-    motor_right.tar_omega_speed = right_speed_rad_s;
+    axis->left->tar_omega_speed = -left_speed_rad_s;
+    axis->right->tar_omega_speed = right_speed_rad_s;
 }
 
 static void gantry_frame_apply_speed_loop(app_extension_motor_t *motor,
@@ -130,20 +202,23 @@ static void gantry_frame_apply_speed_loop(app_extension_motor_t *motor,
                                            DRV_MOTOR_M3508_CURRENT_MAX);
 }
 
-static void gantry_frame_set3508_current_flat(int32_t left_target_count,
-                                             int32_t right_target_count, float dt)
+static void gantry_apply_target(const gantry_axis_t *axis, float target_count,
+                                   const extension_feedback_t *feedback)
 {
-    // 同步纠偏和速度环使用同一份转速反馈。
-    const float left_actual_rad_s = -lib_rpm_to_rad_s(motor_left.motor_data.speed);
-    const float right_actual_rad_s = lib_rpm_to_rad_s(motor_right.motor_data.speed);
-    gantry_frame_update_synchronized_speed(left_target_count, right_target_count,
-                                          left_actual_rad_s, right_actual_rad_s, dt);
-
-    gantry_frame_apply_speed_loop(&motor_left, -left_actual_rad_s, dt);
-    gantry_frame_apply_speed_loop(&motor_right, right_actual_rad_s, dt);
+    axis->ctrl->reference_count = lib_clamp(target_count, EXTENSION_MIN_COUNT, axis->max_count);
+    const int32_t reference = (int32_t)lroundf(axis->ctrl->reference_count);
+    const float left_rad_s = lib_rpm_to_rad_s(feedback->left_rpm);
+    const float right_rad_s = lib_rpm_to_rad_s(feedback->right_rpm);
+    gantry_frame_update_synchronized_speed(axis, reference, feedback, -left_rad_s, right_rad_s, EXTENSION_CTRL_DT);
+    gantry_frame_apply_speed_loop(axis->left, left_rad_s, EXTENSION_CTRL_DT);
+    gantry_frame_apply_speed_loop(axis->right, right_rad_s, EXTENSION_CTRL_DT);
 }
+
 static void gantry_frame_feedback(uint32_t std_id, uint8_t *data, uint8_t len)
 {
+    if (len != 8U || data == NULL || data[0] >= 0x20U) {
+        return;
+    }
     app_extension_motor_t *motor;
     switch (std_id) {
     case EXTENSION_MOTOR_L_FEEDBACK_ID:
@@ -151,6 +226,12 @@ static void gantry_frame_feedback(uint32_t std_id, uint8_t *data, uint8_t len)
         break;
     case EXTENSION_MOTOR_R_FEEDBACK_ID:
         motor = &motor_right;
+        break;
+    case EXTENSION_MOTOR_HIGH_L_FEEDBACK_ID:
+        motor = &motor_high_l;
+        break;
+    case EXTENSION_MOTOR_HIGH_R_FEEDBACK_ID:
+        motor = &motor_high_r;
         break;
     default:
         return;
@@ -168,103 +249,155 @@ static void gantry_frame_feedback(uint32_t std_id, uint8_t *data, uint8_t len)
 
 void app_armored_extension_init(void)
 {
-    gantry_frame_pid_init();
+    gantry_frame_pid_flat_init(&motor_left);
+    gantry_frame_pid_flat_init(&motor_right);
+    gantry_frame_pid_lift_init(&motor_high_l);
+    gantry_frame_pid_lift_init(&motor_high_r);
+    s_lift = (extension_ctrl_t){0};
+    motor_high_l.tar_omega_speed = motor_high_r.tar_omega_speed = 0.0f;
+    motor_high_l.send_current = motor_high_r.send_current = 0;
+    s_extension = (extension_ctrl_t){0};
+    s_ticks = 0U;
+    s_can_tx_failures = 0U;
+    motor_left.tar_omega_speed = motor_right.tar_omega_speed = 0.0f;
+    motor_left.send_current = motor_right.send_current = 0;
+    bsp_can_rx_reg(&hcan2, EXTENSION_MOTOR_HIGH_L_FEEDBACK_ID, gantry_frame_feedback);
+    bsp_can_rx_reg(&hcan2, EXTENSION_MOTOR_HIGH_R_FEEDBACK_ID, gantry_frame_feedback);
     bsp_can_rx_reg(&hcan2, EXTENSION_MOTOR_L_FEEDBACK_ID, gantry_frame_feedback);
     bsp_can_rx_reg(&hcan2, EXTENSION_MOTOR_R_FEEDBACK_ID, gantry_frame_feedback);
 }
 
-static void gantry_frame_update_reference(int32_t target_count, float move_max_speed_rpm,
-                                          float dt, int32_t *reference_count)
+bool app_armored_extension_tick_1khz(void)
 {
-    static int32_t start_count;
-    static int32_t goal_count;
-    static double elapsed;
-    static double duration;
+    if (++s_ticks < EXTENSION_CTRL_PERIOD_MS) {
+        return false;
+    }
+    s_ticks = 0U;
+    return true;
+}
 
-    // 上一段轨迹走完后，才受理新目标。
-    if (elapsed >= duration && target_count != goal_count) {
-        start_count = goal_count;
-        goal_count = target_count;
-        elapsed = 0.0;
-        const double distance = fabs((double)goal_count - start_count);
-        const double counts_per_rpm = M3508_COUNTS_PER_REV / 60.0;
-        const double max_speed_counts_per_s = move_max_speed_rpm * counts_per_rpm;
-        const double max_acceleration_counts_per_s2 = max_acceleration_rpm_per_s * counts_per_rpm;
-        // 三次插值的峰值速度为 1.5d/T，峰值加速度为 6d/T²。
-        duration = fmax(1.5 * distance / max_speed_counts_per_s,
-                        sqrt(6.0 * distance / max_acceleration_counts_per_s2));
+static void gantry_zero_current(const gantry_axis_t *axis)
+{
+    /* 保留编码器零点、累计位置和分频相位，下一次使能从实测位置起步。 */
+    *axis->ctrl = (extension_ctrl_t){0};
+    lib_pid_reset(&axis->left->position_loop);
+    lib_pid_reset(&axis->left->speed_loop);
+    lib_pid_reset(&axis->right->position_loop);
+    lib_pid_reset(&axis->right->speed_loop);
+    axis->left->tar_omega_speed = axis->right->tar_omega_speed = 0.0f;
+    axis->left->send_current = axis->right->send_current = 0;
+}
+
+static bool gantry_begin_cycle(const gantry_axis_t *axis, extension_feedback_t *feedback)
+{
+    /* 每周期只取一次反馈，避免 CAN 中断在限位判断和 PID 之间改变数据。 */
+    const uint32_t irq_state = __get_PRIMASK();
+    __disable_irq();
+    const bool ready = axis->left->encoder_initialized && axis->right->encoder_initialized;
+    feedback->left_count = -axis->left->position_count;
+    feedback->right_count = axis->right->position_count;
+    feedback->left_rpm = axis->left->motor_data.speed;
+    feedback->right_rpm = axis->right->motor_data.speed;
+    __set_PRIMASK(irq_state);
+
+    if (ready && axis->ctrl->mode == EXTENSION_STOPPED) {
+        const float mean_count = 0.5f * ((float)feedback->left_count + (float)feedback->right_count);
+        axis->ctrl->reference_count = lib_clamp(mean_count, EXTENSION_MIN_COUNT, axis->max_count);
+    }
+    return ready;
+}
+
+static void gantry_ctrl_rate(const gantry_axis_t *axis, float speed_rpm)
+{
+    extension_feedback_t feedback;
+    if (!isfinite(speed_rpm) || !gantry_begin_cycle(axis, &feedback)) {
+        gantry_zero_current(axis);
+        return;
     }
 
-    if (elapsed < duration) {
-        elapsed = fmin(elapsed + fmax(dt, 0.0), duration);
+    /* 从位置模式切入时延续当前插值点，松开摇杆不会跳到旧目标或轨迹终点。 */
+    axis->ctrl->mode = EXTENSION_RATE;
+    const bool can_extend = feedback.left_count < axis->max_count &&
+                            feedback.right_count < axis->max_count;
+    const bool can_retract = feedback.left_count > EXTENSION_MIN_COUNT &&
+                             feedback.right_count > EXTENSION_MIN_COUNT;
+    float target_count = axis->ctrl->reference_count;
+    if ((speed_rpm > 0.0f && can_extend) || (speed_rpm < 0.0f && can_retract)) {
+        const float rpm = lib_clamp(speed_rpm, -EXTENSION_MAX_SPEED_RPM, EXTENSION_MAX_SPEED_RPM);
+        target_count += rpm * (M3508_COUNTS_PER_REV / 60.0f) * EXTENSION_CTRL_DT;
     }
-    *reference_count = goal_count;
-    if (elapsed < duration) {
-        const double u = elapsed / duration;
+    gantry_apply_target(axis, target_count, &feedback);
+}
+
+void extension_stop(void)
+{
+    gantry_zero_current(&s_flat_axis);
+}
+
+void extension_ctrl_rate(float speed_rpm)
+{
+    gantry_ctrl_rate(&s_flat_axis, speed_rpm);
+}
+
+void lift_stop(void)
+{
+    gantry_zero_current(&s_high_axis);
+}
+
+void lift_ctrl_rate(float speed_rpm)
+{
+    gantry_ctrl_rate(&s_high_axis, speed_rpm);
+}
+
+void lift_ctrl_position(int32_t target_count)
+{
+    extension_feedback_t feedback;
+    if (!gantry_begin_cycle(&s_high_axis, &feedback)) {
+        gantry_zero_current(&s_high_axis);
+        return;
+    }
+    /* 与云端一致，限幅后直接进入位置环，不经过伸缩的三次插值。 */
+    s_lift.mode = EXTENSION_POSITION;
+    gantry_apply_target(&s_high_axis, (float)target_count, &feedback);
+}
+
+static void extension_start_trajectory(int32_t goal_count, float max_speed_rpm)
+{
+    /* 从上一周期交给位置环的参考点重新规划，丢弃中断前的旧轨迹。 */
+    s_extension.start_count = (int32_t)lroundf(s_extension.reference_count);
+    s_extension.goal_count = goal_count;
+    s_extension.elapsed = 0.0;
+    const double distance = fabs((double)goal_count - s_extension.start_count);
+    const double counts_per_rpm = M3508_COUNTS_PER_REV / 60.0;
+    const double max_speed = fminf(max_speed_rpm, EXTENSION_MAX_SPEED_RPM) * counts_per_rpm;
+    const double max_accel = EXTENSION_MAX_ACCEL_RPM_S * counts_per_rpm;
+    /* 三次插值的峰值速度为 1.5d/T，峰值加速度为 6d/T²。 */
+    s_extension.duration = fmax(1.5 * distance / max_speed, sqrt(6.0 * distance / max_accel));
+}
+
+void extension_ctrl_position(int32_t target_count, float max_speed_rpm)
+{
+    extension_feedback_t feedback;
+    if (!isfinite(max_speed_rpm) || max_speed_rpm <= 0.0f || !gantry_begin_cycle(&s_flat_axis, &feedback)) {
+        extension_stop();
+        return;
+    }
+
+    const int32_t goal = (int32_t)lib_clamp((float)target_count, EXTENSION_MIN_COUNT, EXTENSION_MAX_COUNT);
+    /* 切入时立即规划。连续定位时沿用原策略，走完当前段才接收新目标。 */
+    if (s_extension.mode != EXTENSION_POSITION ||
+        (s_extension.elapsed >= s_extension.duration && goal != s_extension.goal_count)) {
+        extension_start_trajectory(goal, max_speed_rpm);
+    }
+    s_extension.mode = EXTENSION_POSITION;
+
+    s_extension.elapsed = fmin(s_extension.elapsed + EXTENSION_CTRL_DT, s_extension.duration);
+    int32_t reference = s_extension.goal_count;
+    if (s_extension.elapsed < s_extension.duration) {
+        const double u = s_extension.elapsed / s_extension.duration;
         const double progress = u * u * (3.0 - 2.0 * u);
-        const double distance = (double)goal_count - start_count;
-        *reference_count = (int32_t)lround(start_count + distance * progress);
+        const double distance = (double)s_extension.goal_count - s_extension.start_count;
+        reference = (int32_t)lround(s_extension.start_count + distance * progress);
     }
-}
-// 对遥控通道积分，得到伸出方向为正的公共位置目标。
-static void gantry_frame_update_dbus_target(uint16_t channel_value,
-                                           float move_max_speed_rpm, float dt,
-                                           int32_t *target_count)
-{
-    const float dead_zone = 5.0f;
-    // 相对上电零点的遥控行程，单位为累计编码器计数。
-    const float min_count = 0.0f;
-    const float max_count = 926100.0f;
-
-    const float left_count = -(float)motor_left.position_count;
-    const float right_count = (float)motor_right.position_count;
-    if (!s_gantry_dbus_target_initialized) {
-        s_gantry_dbus_target_count = lib_clamp(
-            0.5f * (left_count + right_count), min_count, max_count);
-        s_gantry_dbus_target_initialized = true;
-    }
-    const float centered = (float)channel_value - DRV_DBUS_CHANNEL_CENTER;
-    const float magnitude = lib_clamp((fabsf(centered) - dead_zone) /
-                                      (DRV_DBUS_CHANNEL_RANGE - dead_zone), 0.0f, 1.0f);
-    const float stick = copysignf(magnitude, centered);
-    const bool can_extend = left_count < max_count && right_count < max_count;
-    const bool can_retract = left_count > min_count && right_count > min_count;
-    if ((stick > 0.0f && can_extend) || (stick < 0.0f && can_retract)) {
-        const float counts_per_s = stick * move_max_speed_rpm * (M3508_COUNTS_PER_REV / 60.0f);
-        s_gantry_dbus_target_count = lib_clamp(
-            s_gantry_dbus_target_count + counts_per_s * dt, min_count, max_count);
-    }
-    *target_count = (int32_t)lroundf(s_gantry_dbus_target_count);
-}
-
-/** 根据位置目标运行左右电机的位置环、同步纠偏和速度环。 */
-static void gantry_frame_update_current_flat(int32_t position_target_count, float dt, float max_speed)
-{
-    const drv_dbus_data_t *dbus = drv_dbus_port_get_data();
-    if (!motor_left.encoder_initialized || !motor_right.encoder_initialized || dbus == NULL) {
-        motor_left.send_current = 0;
-        motor_right.send_current = 0;
-        return;
-    }
-    int32_t ref_count;
-    if (dbus->rc.s1 == DRV_DBUS_SWITCH_UP) {
-        gantry_frame_update_dbus_target(dbus->rc.ch[0], max_speed, dt, &ref_count);
-    } else {
-        gantry_frame_update_reference(position_target_count, max_speed, dt, &ref_count);
-    }
-    gantry_frame_set3508_current_flat(-ref_count, ref_count, dt);
-}
-
-void app_armored_extension_1khz(int32_t target_count)
-{
-    static uint8_t ticks;
-    if (++ticks < 4U) {
-        return;
-    }
-    ticks = 0U;
-
-    gantry_frame_update_current_flat(target_count, 0.004f, max_speed_rpm);
-    //gantry_frame_send_current_group(0x200U, 0x201U);
-    //gantry_frame_send_current_group(M3508_SEND_ID, 0x205U);
-    drv_servo_port_start();
+    gantry_apply_target(&s_flat_axis, (float)reference, &feedback);
 }
