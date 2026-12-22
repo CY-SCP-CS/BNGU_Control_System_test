@@ -14,7 +14,7 @@ $includeDirs = @('Self_core', 'Self_core/App/sentry/gimbal', 'Self_core/Drv/Drv_
     'Self_core/Lib/Lib_filter', 'Self_core/Lib/Lib_pid',
     'Self_core/Drv/Drv_motor', 'Self_core/Drv/Drv_power_measure',
     'Self_core/Drv/Drv_referee', 'Self_core/Drv/Drv_super_cap')
-$ccArgs = @('-DSENTRY_CHASSIS_VOFA_DEBUG_ENABLE=1', '-std=c11', '-Wall', '-Werror', '-fcommon', '-mno-ms-bitfields')
+$ccArgs = @('-DCURRENT_BOARD=0', '-DCURRENT_ROBOT=2', '-DSENTRY_CHASSIS_VOFA_DEBUG_ENABLE=1', '-std=c11', '-Wall', '-Werror', '-fcommon', '-mno-ms-bitfields')
 foreach ($dir in $includeDirs) { $ccArgs += '-I' + $dir }
 $sources = @('tests/chassis/test_chassis_vofa_debug.c', 'Self_core/Drv/Drv_vofa/drv_vofa.c', 'Self_core/Lib/Lib_math/lib_math.c',
     'Self_core/Lib/Lib_filter/lib_filter.c', 'Self_core/Lib/Lib_pid/lib_pid.c',

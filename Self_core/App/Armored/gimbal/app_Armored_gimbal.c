@@ -7,7 +7,7 @@
 #include "Drv/Drv_motor/drv_motor.h"
 #include "Lib/Lib_math/lib_math.h"
 #include "Lib/Lib_pid/lib_pid.h"
-#include "App/Armored/Armored_cfg.h"
+#include "Config/armored/armored_cfg.h"
 #include <math.h>
 #include <string.h>
 
