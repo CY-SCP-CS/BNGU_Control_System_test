@@ -11,7 +11,7 @@
 | BSP | `Self_core/Bsp` | 将 CAN、UART、定时器、SPI 等 HAL 外设封装给驱动 |
 | LIB | `Self_core/Lib` | 不依赖硬件的数学、滤波和 PID 算法 |
 
-APP 组织系统调度和机器人控制；公共通信模块会通过 BSP CAN 接口收发板间报文，设备驱动则通过 BSP 适配硬件。LIB 是纯算法模块。应用配置由 `Self_core/project_cfg.h` 选择。
+APP 组织系统调度和机器人控制；公共通信模块会通过 BSP CAN 接口收发板间报文，设备驱动则通过 BSP 适配硬件。LIB 是纯算法模块。CMake 预设或 Keil Target 指定车组和板型，`Self_core/project_cfg.h` 统一引入配置。
 
 ## 2. 系统与应用接口
 
@@ -194,7 +194,7 @@ uint32_t drv_imu_port_get_error_count(void);
 
 端口采样分为异步启动和快照复制；`snapshot_update()` 返回 `1` 表示拿到了新的一组完整采样。在线状态由最近一次完整快照的时间决定。
 
-姿态解算使用 `drv_imu_update()`，按 `imu->algorithm` 分发至 Mahony、EKF 或 VQF。初始化默认使用 Mahony；云台启动时读取 `project_cfg.h` 的 `IMU_AHRS_ALGORITHM`。三个专用 `*_update()` 入口会自动切换算法。`dt` 为两次有效采样之间的秒数，有效范围为 `(0, 0.1]`；非有限或越界周期、非有限陀螺数据会跳过更新，加速度为零或非有限时仍进行陀螺积分。更新不读取硬件、不换算原始数据、不转换欧拉角。
+姿态解算使用 `drv_imu_update()`，按 `imu->algorithm` 分发至 Mahony、EKF 或 VQF。初始化默认使用 Mahony；云台启动时读取 `Config/algorithm_cfg.h` 的 `IMU_AHRS_ALGORITHM`。三个专用 `*_update()` 入口会自动切换算法。`dt` 为两次有效采样之间的秒数，有效范围为 `(0, 0.1]`；非有限或越界周期、非有限陀螺数据会跳过更新，加速度为零或非有限时仍进行陀螺积分。更新不读取硬件、不换算原始数据、不转换欧拉角。
 
 滤波器四元数为标量在前的传感器系到世界系旋转；传感器水平放置时，静止加速度读数沿其 `+Z`，竖装时该方向会落在其他传感器轴上。全部算法先扣除 `gyro_offset`、`acc_offset`；EKF/VQF 在线估计额外的残余陀螺零偏，单位 rad/s，保存在 `imu->filter.ekf.bias` / `imu->filter.vqf.bias`，不修改原始角速度或静态标定值。六轴传感器无法提供绝对航向；运动中绕重力方向的零偏不可观，yaw 仍可能长期漂移。
 
