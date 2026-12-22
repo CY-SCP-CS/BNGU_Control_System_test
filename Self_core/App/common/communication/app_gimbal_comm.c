@@ -5,6 +5,7 @@
  *          CAN RX 回调在中断上下文执行, 只做数据拷贝不调用复杂逻辑
  */
 #include "app_gimbal_comm.h"
+#include "project_cfg.h"
 #include "app_chassis_comm.h"
 #include "app_sentry_gimbal.h"
 
@@ -355,4 +356,434 @@ void app_gimbal_comm_quat_tx(int16_t q0, int16_t q1,
     if (result == 0U) {
         app_gimbal_quat_tx_debug.accepted_count++;
     }
+}
+
+/* ============================ Armored ========================== */
+
+static uint8_t s_armored_cmd_frame[8];
+static volatile uint8_t s_armored_cmd_received;
+
+#if CURRENT_BOARD == BOARD_GIMBAL
+static void on_armored_cmd(uint32_t id, uint8_t *data, uint8_t len)
+{
+    if (id != ARMORED_CAN_ID_GIMBAL_CMD || !data || len != 8U ||
+        data[0] > 1U || data[1] > ARMORED_GIMBAL_MODE_RELATIVE_ANGLE ||
+        data[6] > ARMORED_CMD_SOURCE_PC) {
+        return;
+    }
+    memcpy(s_armored_cmd_frame, data, 8U);
+    s_armored_cmd_received = 1U;
+}
+#endif
+
+uint8_t app_gimbal_armored_cmd_rx(Armored_gimbal_cmd_t *out)
+{
+    if (!out) {
+        return 0U;
+    }
+    uint8_t data[8];
+    const uint32_t irq_state = __get_PRIMASK();
+    __disable_irq();
+    const uint8_t received = s_armored_cmd_received;
+    memcpy(data, s_armored_cmd_frame, sizeof(data));
+    __set_PRIMASK(irq_state);
+
+    *out = (Armored_gimbal_cmd_t){0};
+    if (!received) {
+        return 0U;
+    }
+    /* 单独停云台时仍保留来源。整车停止优先于使能和运动模式。 */
+    out->source = (Armored_cmd_source_t)data[6];
+    if (out->source != ARMORED_CMD_SOURCE_STOP && data[0] && data[1] != ARMORED_GIMBAL_MODE_STOP) {
+        out->enable = 1U;
+        out->mode = (Armored_gimbal_mode_t)data[1];
+        out->yaw_target = (int16_t)(data[2] | (data[3] << 8)) / 100.0f;
+        out->pitch_target = (int16_t)(data[4] | (data[5] << 8)) / 100.0f;
+    }
+    return received;
+}
+
+/* 0x150 的两个目标均按百分之一单位量化，以小端序写入。 */
+static uint8_t armored_encode_target(float target, uint8_t dst[2])
+{
+    if (!isfinite(target) || target < -327.68f || target > 327.67f) {
+        return 1U;
+    }                             //四舍五入
+    const uint16_t raw = (uint16_t)lroundf(target * 100.0f);
+    dst[0] = (uint8_t)raw;
+    dst[1] = (uint8_t)(raw >> 8);
+    return 0U;
+}
+
+uint8_t app_chassis_armored_gimbal_cmd_tx(const Armored_gimbal_cmd_t *cmd)
+{
+    if (cmd == NULL || cmd->enable > 1U ||
+        (unsigned)cmd->source > ARMORED_CMD_SOURCE_PC ||
+        (unsigned)cmd->mode > ARMORED_GIMBAL_MODE_RELATIVE_ANGLE) {
+        return 1U;
+    }
+
+    uint8_t data[8] = {0};
+    data[6] = (uint8_t)cmd->source;
+    if (cmd->source != ARMORED_CMD_SOURCE_STOP && cmd->enable && cmd->mode != ARMORED_GIMBAL_MODE_STOP) {
+        data[0] = cmd->enable;
+        data[1] = (uint8_t)cmd->mode;
+        if (armored_encode_target(cmd->yaw_target, &data[2]) ||
+            armored_encode_target(cmd->pitch_target, &data[4])) {
+            return 1U;
+        }
+    }
+    return bsp_can_tx(&hcan1, ARMORED_CAN_ID_GIMBAL_CMD, data);
+}
+
+uint8_t app_gimbal_armored_feedback_tx(const Armored_gimbal_feedback_t *feedback)
+{
+    if (feedback == NULL) {return 1U;}
+
+    uint8_t data[8] = {0};
+
+    if (feedback->yaw_ready) {
+        const float angle = feedback->yaw_relative_deg;
+        const float speed = feedback->yaw_relative_dps;
+
+        if (!isfinite(angle) || !isfinite(speed) ||angle < -327.68f || angle > 327.67f ||
+            speed < -3276.8f || speed > 3276.7f) {return 1U;}
+
+        const uint16_t angle_raw =(uint16_t)lroundf(angle * 100.0f);
+
+        const uint16_t speed_raw =(uint16_t)lroundf(speed * 10.0f);
+
+        data[0] = (uint8_t)angle_raw;
+        data[1] = (uint8_t)(angle_raw >> 8);
+
+        data[2] = (uint8_t)speed_raw;
+        data[3] = (uint8_t)(speed_raw >> 8);
+    }
+
+    data[4] = feedback->yaw_ready ? 1U : 0U;
+    data[5] = feedback->imu_ready ? 1U : 0U;
+
+    return bsp_can_tx(&hcan1,ARMORED_CAN_ID_GIMBAL_FEEDBACK,data);
+}
+
+static uint8_t s_armored_feedback_frame[8];
+static volatile uint8_t s_armored_feedback_received;
+
+#if CURRENT_BOARD == BOARD_CHASSIS
+static void on_armored_feedback(uint32_t id, uint8_t *data, uint8_t len)
+{
+    if (id != ARMORED_CAN_ID_GIMBAL_FEEDBACK || !data || len != 8U ||
+        data[4] > 1U || data[5] > 1U) {
+        return;
+        }
+    memcpy(s_armored_feedback_frame, data, 8U);
+    s_armored_feedback_received = 1U;
+}
+#endif
+
+/* 三种机构命令各自保存最近一帧，浮点换算在读取时完成。 */
+typedef struct {
+    uint8_t data[8];
+    uint8_t received;
+} armored_cmd_cache_t;
+
+static armored_cmd_cache_t s_extension_rx;
+static armored_cmd_cache_t s_lift_rx;
+static armored_cmd_cache_t s_servo_rx;
+
+static uint16_t armored_read_u16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+static void armored_write_u16(uint8_t *p, uint16_t value)
+{
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+}
+
+static bool armored_pulse_valid(uint16_t pulse)
+{
+    return pulse >= 500U && pulse <= 1500U;
+}
+
+#if CURRENT_BOARD == BOARD_GIMBAL
+static void on_armored_mechanism_cmd(uint32_t id, uint8_t *data, uint8_t len)
+{
+    if (!data || len != 8U) {
+        return;
+    }
+    armored_cmd_cache_t *cache;
+    switch (id) {
+    case ARMORED_CAN_ID_EXTENSION_CMD:
+    case ARMORED_CAN_ID_LIFT_CMD:
+        if (data[0] > ARMORED_GANTRY_MODE_POSITION) {
+            return;
+        }
+        if (id == ARMORED_CAN_ID_EXTENSION_CMD && data[0] == ARMORED_GANTRY_MODE_POSITION &&
+            (int16_t)armored_read_u16(data + 2) <= 0) {
+            return;
+        }
+        cache = id == ARMORED_CAN_ID_EXTENSION_CMD ? &s_extension_rx : &s_lift_rx;
+        break;
+    case ARMORED_CAN_ID_SERVO_CMD:
+        if (data[0] > 1U || (data[0] && (!armored_pulse_valid(armored_read_u16(data + 2)) ||
+                                         !armored_pulse_valid(armored_read_u16(data + 4))))) {
+            return;
+        }
+        cache = &s_servo_rx;
+        break;
+    default:
+        return;
+    }
+    memcpy(cache->data, data, sizeof(cache->data));
+    cache->received = 1U;
+}
+#endif
+
+static uint8_t armored_read_snapshot(const armored_cmd_cache_t *cache, uint8_t data[8])
+{
+    const uint32_t irq_state = __get_PRIMASK();
+    __disable_irq();
+    memcpy(data, cache->data, sizeof(cache->data));
+    const uint8_t received = cache->received;
+    __set_PRIMASK(irq_state);
+    return received;
+}
+
+static uint8_t armored_gantry_tx(uint32_t id, Armored_gantry_mode_t mode,
+                                 float rpm, int32_t count)
+{
+    uint8_t data[8] = {0};
+    if ((unsigned)mode > ARMORED_GANTRY_MODE_POSITION ||
+        !isfinite(rpm) || rpm < -3276.8f || rpm > 3276.7f) {
+        return 1U;
+    }
+    const int16_t raw = (int16_t)lroundf(rpm * 10.0f);
+    if (id == ARMORED_CAN_ID_EXTENSION_CMD && mode == ARMORED_GANTRY_MODE_POSITION && raw <= 0) {
+        return 1U;
+    }
+    data[0] = (uint8_t)mode;
+    armored_write_u16(data + 2, (uint16_t)raw);
+    armored_write_u16(data + 4, (uint16_t)count);
+    armored_write_u16(data + 6, (uint16_t)((uint32_t)count >> 16));
+    return bsp_can_tx(&hcan1, id, data);
+}
+
+uint8_t app_chassis_armored_extension_cmd_tx(const Armored_extension_cmd_t *cmd)
+{
+    if (!cmd) {
+        return 1U;
+    }
+    const bool position = cmd->mode == ARMORED_GANTRY_MODE_POSITION;
+    const float rpm = position ? cmd->max_speed_rpm :
+                      (cmd->mode == ARMORED_GANTRY_MODE_RATE ? cmd->speed_rpm : 0.0f);
+    return armored_gantry_tx(ARMORED_CAN_ID_EXTENSION_CMD, cmd->mode, rpm,
+                             position ? cmd->target_count : 0);
+}
+
+uint8_t app_chassis_armored_lift_cmd_tx(const Armored_lift_cmd_t *cmd)
+{
+    if (!cmd) {return 1U;}
+    return armored_gantry_tx(ARMORED_CAN_ID_LIFT_CMD, cmd->mode,
+                             cmd->mode == ARMORED_GANTRY_MODE_RATE ? cmd->speed_rpm : 0.0f,
+                             cmd->mode == ARMORED_GANTRY_MODE_POSITION ? cmd->target_count : 0);
+}
+
+static int32_t armored_read_count(const uint8_t data[8])
+{
+    return (int32_t)(armored_read_u16(data + 4) | ((uint32_t)armored_read_u16(data + 6) << 16));
+}
+
+uint8_t app_gimbal_armored_extension_cmd_rx(Armored_extension_cmd_t *out)
+{
+    if (!out) {
+        return 0U;
+    }
+    *out = (Armored_extension_cmd_t){0};
+    uint8_t data[8];
+    if (!armored_read_snapshot(&s_extension_rx, data)) {
+        return 0U;
+    }
+    out->mode = (Armored_gantry_mode_t)data[0];
+    const float rpm = (int16_t)armored_read_u16(data + 2) / 10.0f;
+    if (out->mode == ARMORED_GANTRY_MODE_RATE) {
+        out->speed_rpm = rpm;
+    } else if (out->mode == ARMORED_GANTRY_MODE_POSITION) {
+        out->max_speed_rpm = rpm;
+        out->target_count = armored_read_count(data);
+    }
+    return 1U;
+}
+
+uint8_t app_gimbal_armored_lift_cmd_rx(Armored_lift_cmd_t *out)
+{
+    if (!out) {
+        return 0U;
+    }
+    *out = (Armored_lift_cmd_t){0};
+    uint8_t data[8];
+    if (!armored_read_snapshot(&s_lift_rx, data)) {
+        return 0U;
+    }
+    out->mode = (Armored_gantry_mode_t)data[0];
+    if (out->mode == ARMORED_GANTRY_MODE_RATE) {
+        out->speed_rpm = (int16_t)armored_read_u16(data + 2) / 10.0f;
+    } else if (out->mode == ARMORED_GANTRY_MODE_POSITION) {
+        out->target_count = armored_read_count(data);
+    }
+    return 1U;
+}
+
+uint8_t app_chassis_armored_servo_cmd_tx(const Armored_servo_cmd_t *cmd)
+{
+    if (!cmd || cmd->enable > 1U) {
+        return 1U;
+    }
+    uint8_t data[8] = {0};
+    if (cmd->enable) {
+        if (!armored_pulse_valid(cmd->pulse1_us) || !armored_pulse_valid(cmd->pulse2_us)) {
+            return 1U;
+        }
+        data[0] = 1U;
+        armored_write_u16(data + 2, cmd->pulse1_us);
+        armored_write_u16(data + 4, cmd->pulse2_us);
+    }
+    return bsp_can_tx(&hcan1, ARMORED_CAN_ID_SERVO_CMD, data);
+}
+
+uint8_t app_gimbal_armored_servo_cmd_rx(Armored_servo_cmd_t *out)
+{
+    if (!out) {
+        return 0U;
+    }
+    *out = (Armored_servo_cmd_t){0};
+    uint8_t data[8];
+    if (!armored_read_snapshot(&s_servo_rx, data)) {
+        return 0U;
+    }
+    if (data[0]) {
+        out->enable = 1U;
+        out->pulse1_us = armored_read_u16(data + 2);
+        out->pulse2_us = armored_read_u16(data + 4);
+    }
+    return 1U;
+}
+
+static void on_armored_pc_cmd(uint32_t id, uint8_t *data, uint8_t len);
+
+void app_armored_comm_init(void)
+{
+    /* CAN1 已启动，清空缓存和注册回调期间避免接收中断写入。 */
+    const uint32_t irq_state = __get_PRIMASK();
+    __disable_irq();
+    /* 两块板各自接收同一帧，使用各自的缓存和更新标志。 */
+    app_armored_pc_cmd_clear();
+    bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_PC_CMD, on_armored_pc_cmd);
+#if CURRENT_BOARD == BOARD_CHASSIS
+    s_armored_feedback_received = 0U;
+    memset(s_armored_feedback_frame, 0, sizeof(s_armored_feedback_frame));
+    bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_GIMBAL_FEEDBACK, on_armored_feedback);
+#elif CURRENT_BOARD == BOARD_GIMBAL
+    s_armored_cmd_received = 0U;
+    memset(s_armored_cmd_frame, 0, sizeof(s_armored_cmd_frame));
+    bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_GIMBAL_CMD, on_armored_cmd);
+    s_extension_rx = (armored_cmd_cache_t){0};
+    s_lift_rx = (armored_cmd_cache_t){0};
+    s_servo_rx = (armored_cmd_cache_t){0};
+    bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_EXTENSION_CMD, on_armored_mechanism_cmd);
+    bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_LIFT_CMD, on_armored_mechanism_cmd);
+    bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_SERVO_CMD, on_armored_mechanism_cmd);
+#endif
+    __set_PRIMASK(irq_state);
+}
+
+uint8_t app_chassis_armored_gimbal_feedback_rx(Armored_gimbal_feedback_t *out)
+{
+    if (!out) {
+        return 0U;
+    }
+    uint8_t data[8];
+    const uint32_t irq_state = __get_PRIMASK();
+    __disable_irq();
+    const uint8_t received = s_armored_feedback_received;
+    memcpy(data, s_armored_feedback_frame, sizeof(data));
+    __set_PRIMASK(irq_state);
+
+    *out = (Armored_gimbal_feedback_t){0};
+    if (received) {
+        out->yaw_ready = data[4];
+        out->imu_ready = data[5];
+        if (out->yaw_ready) {
+            out->yaw_relative_deg = (int16_t)(data[0] | (data[1] << 8)) / 100.0f;
+            out->yaw_relative_dps = (int16_t)(data[2] | (data[3] << 8)) / 10.0f;
+        }
+    }
+    return received;
+}
+
+/** 小电脑命令接收缓存 */
+typedef struct {
+    uint8_t data[8];             // CAN 原始数据
+    uint8_t updated;             // 新帧更新标志
+    uint8_t received;            // 是否收到过有效帧
+    uint32_t last_rx_tick_ms;    // 最近一次有效接收时间
+} armored_pc_rx_cache_t;
+
+static armored_pc_rx_cache_t s_pc_rx;
+
+static void on_armored_pc_cmd(uint32_t id, uint8_t *data, uint8_t len)
+{
+    if (id != ARMORED_CAN_ID_PC_CMD || !data || len != sizeof(s_pc_rx.data)) {
+        return;
+    }
+    memcpy(s_pc_rx.data, data, sizeof(s_pc_rx.data));
+    s_pc_rx.last_rx_tick_ms = bsp_tim_get_tick_ms();
+    s_pc_rx.received = 1U;
+    s_pc_rx.updated = 1U;
+}
+
+uint8_t app_armored_pc_cmd_take(Armored_pc_cmd_t *out)
+{
+    if (!out) {return 0U;}
+
+    /* 复制和清除标志必须在同一临界区内，避免漏掉下一帧。 */
+    uint8_t data[8];
+    const uint32_t irq_state = __get_PRIMASK();
+    __disable_irq();
+    const uint8_t updated = s_pc_rx.updated;
+    if (updated) {
+        memcpy(data, s_pc_rx.data, sizeof(data));
+        s_pc_rx.updated = 0U;
+    }
+    __set_PRIMASK(irq_state);
+    if (!updated) {
+        return 0U;
+    }
+
+    out->yaw_delta_rad = (int16_t)armored_read_u16(data) / 1000.0f;
+    out->pitch_delta_rad = (int16_t)armored_read_u16(data + 2) / 1000.0f;
+    out->chassis_wz = (int16_t)armored_read_u16(data + 4) / 1000.0f;
+    return 1U;
+}
+
+void app_armored_pc_cmd_clear(void)
+{
+    const uint32_t irq_state = __get_PRIMASK();
+    __disable_irq();
+    s_pc_rx = (armored_pc_rx_cache_t){0};
+    __set_PRIMASK(irq_state);
+}
+
+uint8_t app_gimbal_armored_pc_feedback_tx(const Armored_pc_feedback_t *feedback)
+{
+    if (!feedback || !isfinite(feedback->yaw_rad) || !isfinite(feedback->pitch_rad)) {
+        return 1U;
+    }
+
+    /* 沿用云端 STM32 的小端单精度浮点格式。 */
+    uint8_t data[8];
+    memcpy(data, &feedback->yaw_rad, 4U);
+    memcpy(data + 4, &feedback->pitch_rad, 4U);
+    return bsp_can_tx(&hcan1, ARMORED_CAN_ID_PC_FEEDBACK, data);
 }
