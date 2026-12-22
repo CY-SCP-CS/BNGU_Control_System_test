@@ -6,14 +6,7 @@
 
 固件运行在 STM32F407 上。`Core` 和 `Drivers` 提供 CubeMX/HAL 基础；`Self_core/Bsp` 封装板级外设，`Self_core/Drv` 实现传感器、电机和协议驱动，`Self_core/App` 运行底盘、云台和系统控制，`Self_core/Lib` 提供通用算法。
 
-仓库当前默认配置为哨兵云台板：
-
-```c
-#define CURRENT_BOARD BOARD_GIMBAL
-#define CURRENT_ROBOT ROBOT_SENTRY
-```
-
-在 `Self_core/project_cfg.h` 中选择 `BOARD_CHASSIS` 或 `BOARD_GIMBAL`，以及 `ROBOT_HERO`、`ROBOT_INFANTRY` 或 `ROBOT_SENTRY`。更换板型或车组后重新编译并烧录对应控制板。当前已接入的机器人应用是哨兵底盘和哨兵云台；英雄、步兵分支仍为预留位置。
+编译前在 CMake 或 Keil 选择车组和板型，详见[目标对照表和配置文件说明](../cmake/README.md)。`Self_core/project_cfg.h` 统一引入配置，构建必须提供 `CURRENT_BOARD` 和 `CURRENT_ROBOT`。
 
 ## 2. 编译
 
@@ -26,21 +19,21 @@
 
 ### CMake 构建
 
-从仓库根目录运行：
+以下以哨兵云台为例，从仓库根目录运行。
 
 ```powershell
-cmake --preset Debug
-cmake --build --preset Debug --parallel 4
+cmake --preset SENTRY_Gimbal_Debug
+cmake --build --preset SENTRY_Gimbal_Debug --parallel 4
 ```
 
-Release 配置：
+构建同一目标的 Release 固件。
 
 ```powershell
-cmake --preset Release
-cmake --build --preset Release --parallel 4
+cmake --preset SENTRY_Gimbal_Release
+cmake --build --preset SENTRY_Gimbal_Release --parallel 4
 ```
 
-生成目录分别为 `build/Debug` 和 `build/Release`，固件文件为 `BNGU_Control_System.elf`。若 CMake 找不到 ARM 编译器，先将工具链的 `bin` 目录加入 `PATH`，再清除对应构建目录中的 CMake 缓存并重新配置。不要复用为另一个板型配置过的旧构建目录。
+生成目录分别为 `build/SENTRY_Gimbal_Debug` 和 `build/SENTRY_Gimbal_Release`，固件文件为 `BNGU_Control_System.elf`。若 CMake 找不到 ARM 编译器，先将工具链的 `bin` 目录加入 `PATH`，再清除对应构建目录中的 CMake 缓存并重新配置。不要复用为另一个板型配置过的旧构建目录。
 
 ### CubeMX 重新生成代码
 
@@ -86,7 +79,7 @@ S2 置中挡进入 CAN 控制后，`0x123` 设置绝对 yaw/pitch 而不改变�
 
 ### IMU 姿态算法
 
-在 `Self_core/project_cfg.h` 中选择姿态算法后重新编译。当前云台默认使用 VQF，另外支持 EKF 和 Mahony：
+在 `Self_core/Config/algorithm_cfg.h` 中选择姿态算法后重新编译。当前云台默认使用 VQF，另外支持 EKF 和 Mahony：
 
 ```c
 #define IMU_AHRS_ALGORITHM DRV_IMU_ALGO_EKF

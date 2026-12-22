@@ -12,17 +12,17 @@
             "name": "Debug",
             "inherits": "default",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Debug",
-                "BNGU_TARGET": ""
-            }
+                "CMAKE_BUILD_TYPE": "Debug"
+            },
+            "hidden": true
         },
         {
             "name": "Release",
             "inherits": "default",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Release",
-                "BNGU_TARGET": ""
-            }
+                "CMAKE_BUILD_TYPE": "Release"
+            },
+            "hidden": true
         },
         {
             "name": "SENTRY_Chassis_Debug",
@@ -82,14 +82,6 @@
         }
     ],
     "buildPresets": [
-        {
-            "name": "Debug",
-            "configurePreset": "Debug"
-        },
-        {
-            "name": "Release",
-            "configurePreset": "Release"
-        },
         {
             "name": "SENTRY_Chassis_Debug",
             "configurePreset": "SENTRY_Chassis_Debug"
