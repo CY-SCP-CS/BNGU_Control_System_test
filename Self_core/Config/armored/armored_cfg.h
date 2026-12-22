@@ -1,12 +1,9 @@
-//
-// Created by 33140 on 2026/10/26.
-//
-
+/**
+ * @file    armored_cfg.h
+ * @brief   装甲车电机与底盘参数
+ */
 #ifndef BNGU_CONTROL_SYSTEM_ARMORED_CFG_H
 #define BNGU_CONTROL_SYSTEM_ARMORED_CFG_H
-
-/** 放一些电机实例和基本信息*/
-
 
 #define M3508_SEND_ID 0x1FF
 #define ARMORED_C620_CURRENT_A_PER_LSB (20.0f / 16384.0f)
