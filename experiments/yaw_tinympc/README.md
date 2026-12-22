@@ -2,7 +2,7 @@
 
 ## 固件配置
 
-在 [sentry_yaw_control_cfg.h](../../Self_core/Config/sentry_yaw_control_cfg.h) 修改宏，或使用编译器预定义覆盖。默认仍是 1 kHz LQR、ESO 仅观测、KF 和 TinyMPC 关闭。新模块只对哨兵云台生效。
+在 [sentry_yaw_control_cfg.h](../../Self_core/Config/sentry/sentry_yaw_control_cfg.h) 修改宏，或使用编译器预定义覆盖。默认仍是 1 kHz LQR、ESO 仅观测、KF 和 TinyMPC 关闭。新模块只对哨兵云台生效。
 
 | 宏 | 可选值 | 作用 |
 |---|---|---|

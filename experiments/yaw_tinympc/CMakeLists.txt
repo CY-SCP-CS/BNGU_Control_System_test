@@ -44,7 +44,8 @@ foreach(mode IN ITEMS 1 2)
         ${gimbal}/app_sentry_yaw_kf.c ${gimbal}/app_sentry_yaw_mpc.c)
     target_include_directories(yaw_runtime_${hz} PRIVATE stubs ${core} ${core}/App/sentry
         ${gimbal} ${core}/Lib/Lib_math ${core}/Lib/Lib_Typedef)
-    target_compile_definitions(yaw_runtime_${hz} PRIVATE SENTRY_YAW_TINYMPC_HZ=${hz}
+    target_compile_definitions(yaw_runtime_${hz} PRIVATE CURRENT_BOARD=1 CURRENT_ROBOT=2
+        SENTRY_YAW_TINYMPC_HZ=${hz}
         SENTRY_YAW_TINYMPC_MODE=${mode} SENTRY_YAW_KF_MODE=${mode})
     if(NOT MSVC)
         target_link_libraries(yaw_runtime_${hz} PRIVATE m)
