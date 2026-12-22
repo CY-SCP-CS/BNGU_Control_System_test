@@ -5,8 +5,7 @@
 
 #include "Drv/Drv_imu/drv_imu.h"
 
-#define HERO_YAW_FEEDBACK_ID   0x141U
-#define HERO_PITCH_FEEDBACK_ID 0x206U
+#include "Config/armored/armored_cfg.h"
 
 /* 摄像头 Pitch 实测位置，抬头时编码器读数减小。 */
 #define HERO_PITCH_TOP_COUNT     3875U

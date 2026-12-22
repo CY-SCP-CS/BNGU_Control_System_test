@@ -5,7 +5,7 @@
 #include "app_Armored_joint.h"
 
 #include "bsp_can.h"
-#include "App/Armored/Armored_cfg.h"
+#include "Config/armored/armored_cfg.h"
 #include <math.h>
 
 // 枚举要放在使用它的结构体之前。

@@ -3,6 +3,7 @@
 !.idea/debug-profiles.xml
 /.tools/
 .vscode/
+/.clangd
 /.settings/
 *.suo
 *.user

@@ -5,7 +5,7 @@
 #include "Drv/Drv_imu/drv_imu.h"
 #include "Drv/Drv_dbus/drv_dbus.h"
 #include "Lib/Lib_math/lib_math.h"
-#include "Navigation_cfg.h"
+#include "Config/navigation/navigation_cfg.h"
 #include <math.h>
 
 typedef enum {

@@ -3,7 +3,7 @@
 //
 
 #include "App/Armored/gimbal/app_Armored_extension_ctrl.h"
-#include "App/Armored/Armored_cfg.h"
+#include "Config/armored/armored_cfg.h"
 #include "Bsp/bsp_can.h"
 #include "Drv/Drv_motor/drv_motor.h"
 #include "Lib/Lib_math/lib_math.h"
