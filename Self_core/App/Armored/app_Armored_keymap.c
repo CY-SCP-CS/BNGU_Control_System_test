@@ -61,6 +61,7 @@ void armored_keymap_dbus_update(const drv_dbus_data_t *dbus, armored_cmd_t *out)
     out->chassis.vy = -DBUS_CHASSIS_MAX_MPS * linear_stick(dbus->rc.ch[2], DBUS_CHASSIS_DEADZONE);
 
     if (dbus->rc.s1 == DRV_DBUS_SWITCH_DOWN) {
+        out->gimbal.enable = 1U;
         out->source = ARMORED_SOURCE_PC;
         return;
     }

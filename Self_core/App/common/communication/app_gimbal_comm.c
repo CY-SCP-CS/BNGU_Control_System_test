@@ -466,6 +466,12 @@ uint8_t app_gimbal_armored_feedback_tx(const Armored_gimbal_feedback_t *feedback
     return bsp_can_tx(&hcan1,ARMORED_CAN_ID_GIMBAL_FEEDBACK,data);
 }
 
+#define ARMORED_GIMBAL_FEEDBACK_TIMEOUT_MS 20U
+
+static uint8_t s_armored_feedback_frame[8];
+static volatile uint8_t s_armored_feedback_received;
+static volatile uint32_t s_armored_feedback_tick_ms;
+
 static uint8_t s_armored_feedback_frame[8];
 static volatile uint8_t s_armored_feedback_received;
 
@@ -477,6 +483,8 @@ static void on_armored_feedback(uint32_t id, uint8_t *data, uint8_t len)
         return;
         }
     memcpy(s_armored_feedback_frame, data, 8U);
+    /* 记录最近一次有效反馈的接收时间 */
+    s_armored_feedback_tick_ms = bsp_tim_get_tick_ms();
     s_armored_feedback_received = 1U;
 }
 #endif
@@ -682,6 +690,7 @@ void app_armored_comm_init(void)
     bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_PC_CMD, on_armored_pc_cmd);
 #if CURRENT_BOARD == BOARD_CHASSIS
     s_armored_feedback_received = 0U;
+    s_armored_feedback_tick_ms = 0U;
     memset(s_armored_feedback_frame, 0, sizeof(s_armored_feedback_frame));
     bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_GIMBAL_FEEDBACK, on_armored_feedback);
 #elif CURRENT_BOARD == BOARD_GIMBAL
@@ -707,18 +716,25 @@ uint8_t app_chassis_armored_gimbal_feedback_rx(Armored_gimbal_feedback_t *out)
     const uint32_t irq_state = __get_PRIMASK();
     __disable_irq();
     const uint8_t received = s_armored_feedback_received;
+    const uint32_t received_ms = s_armored_feedback_tick_ms;
     memcpy(data, s_armored_feedback_frame, sizeof(data));
     __set_PRIMASK(irq_state);
 
     *out = (Armored_gimbal_feedback_t){0};
-    if (received) {
-        out->yaw_ready = data[4];
-        out->imu_ready = data[5];
-        if (out->yaw_ready) {
-            out->yaw_relative_deg = (int16_t)(data[0] | (data[1] << 8)) / 100.0f;
-            out->yaw_relative_dps = (int16_t)(data[2] | (data[3] << 8)) / 10.0f;
-        }
+
+    /* 未收到首帧 */
+    if (!received) {return 0U;}
+    /* 云台反馈超时 */
+    if ((uint32_t)(bsp_tim_get_tick_ms() - received_ms)
+        >= ARMORED_GIMBAL_FEEDBACK_TIMEOUT_MS) {return 0U;}
+
+    out->yaw_ready = data[4];
+    out->imu_ready = data[5];
+    if (out->yaw_ready) {
+        out->yaw_relative_deg = (int16_t)(data[0] | (data[1] << 8)) / 100.0f;
+        out->yaw_relative_dps = (int16_t)(data[2] | (data[3] << 8)) / 10.0f;
     }
+
     return received;
 }
 

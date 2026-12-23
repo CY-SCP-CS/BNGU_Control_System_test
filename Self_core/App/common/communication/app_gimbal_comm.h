@@ -205,7 +205,7 @@ typedef struct {
  *       [4] yaw_ready，[5] imu_ready，[6..7] 预留。无首帧时清零输出。
  *       可重复读取，不判断超时。使用角度前还须检查 yaw_ready。
  * @param out 接收云台反馈的结构体。
- * @return 1 表示已收到有效反馈，0 表示未收到或参数无效。
+ * @return 1 表示已收到有效反馈，0 表示未收到或已超时或参数无效。
  */
 uint8_t app_chassis_armored_gimbal_feedback_rx(Armored_gimbal_feedback_t *out);
 

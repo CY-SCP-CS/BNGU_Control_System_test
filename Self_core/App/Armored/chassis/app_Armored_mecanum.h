@@ -72,6 +72,15 @@ uint8_t mecanum_ctrl_world(float vx_world, float vy_world, float wz,float yaw, f
 uint8_t mecanum_ctrl_body(float vx_body, float vy_body, float wz, float pitch);
 
 /**
+ * @brief 根据航向误差计算底盘目标角速度，仅计算目标值，不发送电流。
+ * @param error_deg 目标航向相对底盘当前航向的角度，单位 °，俯视逆时针为正。
+ * @return 限幅后的目标角速度，单位 rad/s，俯视逆时针为正。
+ *         误差为 NaN、无穷大或绝对值不超过死区时返回 0。
+ * @note 超出死区时，仅对超出部分进行比例控制。
+ */
+float mecanum_heading_ctrl(float error_deg);
+
+/**
  * @brief 清零四路目标转速和电流、重置 PID，并尝试发送零电流帧。
  * @return 0 表示发送已接受，1 表示未初始化或发送失败。
  */
