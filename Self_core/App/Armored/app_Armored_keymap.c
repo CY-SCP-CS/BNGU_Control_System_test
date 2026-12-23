@@ -3,7 +3,6 @@
 //
 
 #include "app_Armored_keymap.h"
-#include "gimbal/app_Armored_extension_ctrl.h"
 #include "App/common/input/app_input.h"
 #include "Lib/Lib_math/lib_math.h"
 
@@ -13,6 +12,7 @@
 #define DBUS_CHASSIS_MAX_MPS   3.0f
 #define DBUS_CHASSIS_DEADZONE  15.0f
 #define DBUS_GANTRY_DEADZONE   5.0f
+#define DBUS_GANTRY_MAX_SPEED_RPM 1000.0f  // 遥控器满杆时伸缩和升降的请求转速
 #define DBUS_SERVO_MIDDLE_US   500U
 #define DBUS_SERVO_DOWN_US     1500U
 #define DBUS_GIMBAL_DEADBAND   5.0f
@@ -61,6 +61,7 @@ void armored_keymap_dbus_update(const drv_dbus_data_t *dbus, armored_cmd_t *out)
     out->chassis.vy = -DBUS_CHASSIS_MAX_MPS * linear_stick(dbus->rc.ch[2], DBUS_CHASSIS_DEADZONE);
 
     if (dbus->rc.s1 == DRV_DBUS_SWITCH_DOWN) {
+        out->gimbal.enable = 1U;
         out->source = ARMORED_SOURCE_PC;
         return;
     }
@@ -72,8 +73,8 @@ void armored_keymap_dbus_update(const drv_dbus_data_t *dbus, armored_cmd_t *out)
     out->lift.mode = ARMORED_GANTRY_RATE;
     if (dbus->rc.s1 == DRV_DBUS_SWITCH_UP) {
         /* wz 和 follow_gimbal 保持零。CH0 增大伸出，CH1 增大上升。 */
-        out->extension.speed_rpm = EXTENSION_MAX_SPEED_RPM * linear_stick(dbus->rc.ch[0], DBUS_GANTRY_DEADZONE);
-        out->lift.speed_rpm = EXTENSION_MAX_SPEED_RPM * linear_stick(dbus->rc.ch[1], DBUS_GANTRY_DEADZONE);
+        out->extension.speed_rpm = DBUS_GANTRY_MAX_SPEED_RPM * linear_stick(dbus->rc.ch[0], DBUS_GANTRY_DEADZONE);
+        out->lift.speed_rpm = DBUS_GANTRY_MAX_SPEED_RPM * linear_stick(dbus->rc.ch[1], DBUS_GANTRY_DEADZONE);
         return;
     }
 
