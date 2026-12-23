@@ -2,21 +2,22 @@
 
 在仓库根目录运行 `cmake --list-presets`。每个 Keil Target 都有 Debug 和 Release 两种预设，配置和构建使用同名预设。
 
-| Keil Target | Debug 预设 | Release 预设 | CURRENT_BOARD | CURRENT_ROBOT |
+| 构建目标 | Debug 预设 | Release 预设 | CURRENT_BOARD | CURRENT_ROBOT |
 |---|---|---|---:|---:|
 | SENTRY_Chassis | SENTRY_Chassis_Debug | SENTRY_Chassis_Release | 0 | 2 |
 | SENTRY_Gimbal | SENTRY_Gimbal_Debug | SENTRY_Gimbal_Release | 1 | 2 |
 | ARMORED_Chassis | ARMORED_Chassis_Debug | ARMORED_Chassis_Release | 0 | 0 |
+| ARMORED_Gimbal（仅 CMake） | ARMORED_Gimbal_Debug | ARMORED_Gimbal_Release | 1 | 0 |
 | NAVIGATION_Chassis | NAVIGATION_Chassis_Debug | NAVIGATION_Chassis_Release | 0 | 3 |
 
-例如，构建哨兵底盘调试固件时执行以下命令。
+例如，构建重装云台调试固件时执行以下命令。
 
 ```sh
-cmake --preset SENTRY_Chassis_Debug
-cmake --build --preset SENTRY_Chassis_Debug
+cmake --preset ARMORED_Gimbal_Debug
+cmake --build --preset ARMORED_Gimbal_Debug
 ```
 
-产物位于 `build/SENTRY_Chassis_Debug/BNGU_Control_System.elf`。其他预设各自使用 `build/<预设名>/`，烧录前核对目录和配置日志里的板型、车组。
+产物位于 `build/ARMORED_Gimbal_Debug/BNGU_Control_System.elf`。其他预设各自使用 `build/<预设名>/`，烧录前核对目录和配置日志里的板型、车组。
 
 - CLion 中重新加载 CMake 项目，在 CMake 设置里启用需要的预设，然后切换对应的 Profile。可执行目标仍为 `BNGU_Control_System`。
 - VS Code 使用 CMake Tools 的 `CMake: Select Configure Preset`，再选择对应的 Build Preset。
