@@ -1,9 +1,12 @@
-/**
- * @file    armored_cfg.h
- * @brief   装甲车电机与底盘参数
- */
+//
+// Created by 33140 on 2026/10/26.
+//
+
 #ifndef BNGU_CONTROL_SYSTEM_ARMORED_CFG_H
 #define BNGU_CONTROL_SYSTEM_ARMORED_CFG_H
+
+/** 放一些电机实例和基本信息*/
+
 
 #define M3508_SEND_ID 0x1FF
 #define ARMORED_C620_CURRENT_A_PER_LSB (20.0f / 16384.0f)
@@ -40,14 +43,14 @@
 
 #define GRAVITY_ARMORED 100    //先乱给一个100N重力
 
-/* 滑轨模块M3508信息 */
-#define EXTENSION_MOTOR_L_FEEDBACK_ID 0x202U  // 伸缩架左侧，电调 2
-#define EXTENSION_MOTOR_R_FEEDBACK_ID 0x201U  // 伸缩架右侧，电调 1
-#define EXTENSION_MOTOR_HIGH_L_FEEDBACK_ID 0x207U  // 升降架负向侧，上升时编码器计数减小
-#define EXTENSION_MOTOR_HIGH_R_FEEDBACK_ID 0x205U  // 升降架正向侧，上升时编码器计数增大
+/* 云台板 CAN2 龙门架 M3508，伸缩和升降共用 0x200 电流帧。 */
+#define EXTENSION_MOTOR_L_FEEDBACK_ID      0x202U
+#define EXTENSION_MOTOR_R_FEEDBACK_ID      0x201U
+#define EXTENSION_MOTOR_HIGH_L_FEEDBACK_ID 0x204U
+#define EXTENSION_MOTOR_HIGH_R_FEEDBACK_ID 0x203U
 
-//gimbal6020和翎控电机ID
+/* 云台板 CAN2 翎控 Yaw 和 GM6020 Pitch 反馈。 */
 #define HERO_YAW_FEEDBACK_ID   0x141U
-#define HERO_PITCH_FEEDBACK_ID 0x209U
+#define HERO_PITCH_FEEDBACK_ID 0x206U
 
 #endif // BNGU_CONTROL_SYSTEM_ARMORED_CFG_H
