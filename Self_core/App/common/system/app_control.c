@@ -11,15 +11,13 @@
 #include "bsp_tim.h"
 #include "app_gimbal_comm.h"
 #include "project_cfg.h"
-#include "App/Armored/gimbal/app_Armored_extension_ctrl.h"
-#include "App/Armored/gimbal/app_Armored_gimbal.h"
+#include "App/Armored/gimbal/app_Armored_g_ctrl.h"
 
 #include "app_sentry_chassis.h"
 #include "app_sentry_gimbal.h"
 #include "App/Navigation/navigation_ctrl.h"
-#include "App/Armored/chassis/app_Armored_super_cap.h"
 #include "App/Armored/chassis/app_Armored_ctrl.h"
-int32_t a_count = 0;
+
 // ─── 私有变量 ─────────────────────────
 #if CURRENT_BOARD == BOARD_GIMBAL && CURRENT_ROBOT == ROBOT_SENTRY
 static uint8_t s_control_divider;
@@ -62,8 +60,7 @@ static void app_control_ready_beep(void)
 static void app_control_chassis_robot_1khz(void)
 {
 #if CURRENT_ROBOT == ROBOT_HERO
-    app_armored_ctrl_1khz_temp(); // 临时：麦轮 PID、关节 MIT 调参
-    //super_cap_ctrl_temp();
+    app_armored_ctrl_1khz();
 #elif CURRENT_ROBOT == ROBOT_INFANTRY
     /* 预留：App/infantry/chassis/app_infantry_chassis_ctrl() */
 #elif CURRENT_ROBOT == ROBOT_SENTRY
@@ -79,8 +76,7 @@ static void app_control_chassis_robot_1khz(void)
 static void app_control_gimbal_robot_1khz(void)
 {
 #if CURRENT_ROBOT == ROBOT_HERO
-    app_armored_extension_1khz(a_count);
-    app_armored_gimbal_ctrl_1khz();
+    app_armored_g_ctrl_1khz();
 #elif CURRENT_ROBOT == ROBOT_INFANTRY
     /* 预留：App/infantry/gimbal/app_infantry_gimbal_ctrl() */
 #elif CURRENT_ROBOT == ROBOT_SENTRY
