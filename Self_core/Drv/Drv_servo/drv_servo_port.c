@@ -30,3 +30,8 @@ void drv_servo_port_set_pulse(uint16_t pulse1_us, uint16_t pulse2_us)
     bsp_tim_pwm_set_compare(&htim1, TIM_CHANNEL_1, servo_clamp_pulse(pulse1_us));
     bsp_tim_pwm_set_compare(&htim1, TIM_CHANNEL_2, servo_clamp_pulse(pulse2_us));
 }
+
+void drv_servo_port_start(void)
+{
+    /* 保留旧接口，避免 framework 上现有云台代码编译失败。 */
+}

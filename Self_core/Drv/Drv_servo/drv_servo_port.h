@@ -15,4 +15,10 @@ void drv_servo_port_init(void);
  */
 void drv_servo_port_set_pulse(uint16_t pulse1_us, uint16_t pulse2_us);
 
+/**
+ * @brief 兼容旧调用点的空接口。
+ * @note 旧云台代码仍会调用此函数；当前实现不再根据遥控器更新脉宽。
+ */
+void drv_servo_port_start(void);
+
 #endif
