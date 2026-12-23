@@ -174,4 +174,199 @@ void app_gimbal_comm_shoot_tx(const uint8_t data[8]);
  */
 void app_gimbal_comm_quat_tx(int16_t q0, int16_t q1, int16_t q2, int16_t q3);
 
+/* ================= Armored ================= */
+
+#define ARMORED_CAN_ID_GIMBAL_CMD  0x150U  // 云台控制命令
+#define ARMORED_CAN_ID_GIMBAL_FEEDBACK  0x151U  // 云台反馈
+#define ARMORED_CAN_ID_EXTENSION_CMD  0x152U  // 伸缩控制
+#define ARMORED_CAN_ID_LIFT_CMD       0x153U  // 升降控制
+#define ARMORED_CAN_ID_SERVO_CMD      0x154U  // 舵机控制
+#define ARMORED_CAN_ID_PC_FEEDBACK  0x163U  // 云台角度反馈
+#define ARMORED_CAN_ID_PC_CMD       0x165U  // 小电脑控制命令
+
+/**
+ * @brief 两板均接收 0x165，底盘板另收 0x151，云台板另收 0x150 和 0x152～0x154。
+ * @note HERO 在 CAN1 启动后调用一次。重新初始化后需等待新的有效帧。
+ */
+void app_armored_comm_init(void);
+
+/** HERO 云台反馈 */
+typedef struct {
+    float yaw_relative_deg;
+    float yaw_relative_dps;
+
+    uint8_t yaw_ready;
+    uint8_t imu_ready;
+} Armored_gimbal_feedback_t;
+
+/**
+ * @brief 获取云台板回传的反馈快照。
+ * @note 0x151 小端 int16_t，[0..1] 相对角度 ×100，[2..3] 相对角速度 ×10，
+ *       [4] yaw_ready，[5] imu_ready，[6..7] 预留。无首帧时清零输出。
+ *       可重复读取，不判断超时。使用角度前还须检查 yaw_ready。
+ * @param out 接收云台反馈的结构体。
+ * @return 1 表示已收到有效反馈，0 表示未收到或参数无效。
+ */
+uint8_t app_chassis_armored_gimbal_feedback_rx(Armored_gimbal_feedback_t *out);
+
+/**
+ * @brief 通过 CAN1 向底盘板发送云台反馈。
+ * @param feedback 云台反馈数据。
+ * @return 0 表示提交成功，1 表示参数无效或提交失败。
+ */
+uint8_t app_gimbal_armored_feedback_tx(const Armored_gimbal_feedback_t *feedback);
+
+
+/** Armored 云台通信控制模式 */
+typedef enum {
+    ARMORED_GIMBAL_MODE_STOP           = 0, // 停止输出
+    ARMORED_GIMBAL_MODE_WORLD_RATE     = 1, // 世界系角速度
+    ARMORED_GIMBAL_MODE_RELATIVE_RATE  = 2, // 相对角速度
+    ARMORED_GIMBAL_MODE_WORLD_ANGLE    = 3, // 世界系角度
+    ARMORED_GIMBAL_MODE_RELATIVE_ANGLE = 4, // 相对角度
+} Armored_gimbal_mode_t;
+
+/** 重装板间通信控制源 */
+typedef enum {
+    ARMORED_CMD_SOURCE_STOP = 0, // 整车停止
+    ARMORED_CMD_SOURCE_DBUS = 1, // 遥控器
+    ARMORED_CMD_SOURCE_PC   = 2, // 小电脑
+} Armored_cmd_source_t;
+
+/** Armored 云台控制命令 */
+typedef struct {
+    uint8_t enable;     // 云台使能
+    Armored_cmd_source_t source;     // 控制源
+    Armored_gimbal_mode_t mode;       // Armored_gimbal_mode_t
+
+    float yaw_target;   // 根据模式为 °/s 或 °
+    float pitch_target; // 低头为正，按模式为 °/s 或 °，与编码器同向
+} Armored_gimbal_cmd_t;
+
+/**
+ * @brief 通过 CAN1 向云台板发送云台控制命令。
+ * @param cmd enable 取 0 或 1，mode 取 Armored_gimbal_mode_t 定义的值。
+ * @note 0x150 共 8 字节，[0] 使能，[1] 模式，[2..3] Yaw，[4..5] Pitch，[6] source，[7] 预留置零。
+ *       两个目标均为小端 int16_t，分辨率 0.01 °/s 或 0.01 °，范围 -327.68～327.67。
+ *       source 为 STOP 时发送全零帧。失能或模式为 STOP 时保留控制源并清零其余字段。
+ *       参数非法或运动目标非有限、越界时不发帧。
+ * @return 0 表示提交成功，1 表示参数无效或提交失败。
+ */
+uint8_t app_chassis_armored_gimbal_cmd_tx(const Armored_gimbal_cmd_t *cmd);
+
+/**
+ * @brief 获取底盘板下发的云台控制命令快照。
+ * @note 未收到首帧时清零输出。STOP 也是有效帧。可重复读取，不判断超时。
+ * @param out 接收云台命令的结构体。
+ * @return 1 表示已收到有效命令，0 表示未收到或参数无效。
+ */
+uint8_t app_gimbal_armored_cmd_rx(Armored_gimbal_cmd_t *out);
+
+/** 龙门架通信模式，伸缩和升降分别选择。 */
+typedef enum {
+    ARMORED_GANTRY_MODE_STOP     = 0, // 零电流
+    ARMORED_GANTRY_MODE_RATE     = 1, // 零速保持目标
+    ARMORED_GANTRY_MODE_POSITION = 2
+} Armored_gantry_mode_t;
+
+/** 0x152 伸缩命令。 */
+typedef struct {
+    Armored_gantry_mode_t mode;
+    float speed_rpm;      // RATE，伸出为正
+    int32_t target_count; // POSITION，转子累计计数
+    float max_speed_rpm;  // POSITION，正的规划速度上限
+} Armored_extension_cmd_t;
+
+/**
+ * @brief 云台板读取最近一次有效的伸缩命令（0x152），不检查超时。
+ * @param out 接收命令快照。RATE 读取 speed_rpm，POSITION 读取 target_count 和 max_speed_rpm。
+ * @return 已收到有效帧返回 1，未收到时清零输出并返回 0，空指针返回 0。
+ */
+uint8_t app_gimbal_armored_extension_cmd_rx(Armored_extension_cmd_t *out);
+
+/**
+ * @brief 底盘板通过 CAN1 向云台板发送伸缩命令（0x152）。
+ * @param cmd RATE 指定转速，POSITION 指定目标计数和最大规划转速，STOP 请求零电流。
+ * @return 提交成功返回 0，参数无效或提交失败返回 1。
+ */
+uint8_t app_chassis_armored_extension_cmd_tx(const Armored_extension_cmd_t *cmd);
+
+/** 0x153 升降命令。 */
+typedef struct {
+    Armored_gantry_mode_t mode;
+    float speed_rpm;      // RATE，上升为正
+    int32_t target_count; // POSITION，直接给定位置
+} Armored_lift_cmd_t;
+
+/**
+ * @brief 底盘板通过 CAN1 向云台板发送升降命令（0x153）。
+ * @param cmd RATE 指定转速，POSITION 直接指定目标计数，STOP 请求零电流。
+ * @return 提交成功返回 0，参数无效或提交失败返回 1。
+ */
+uint8_t app_chassis_armored_lift_cmd_tx(const Armored_lift_cmd_t *cmd);
+
+/**
+ * @brief 云台板读取最近一次有效的升降命令（0x153），不检查超时。
+ * @param out 接收命令快照。RATE 读取 speed_rpm，POSITION 读取 target_count。
+ * @return 已收到有效帧返回 1，未收到时清零输出并返回 0，空指针返回 0。
+ */
+uint8_t app_gimbal_armored_lift_cmd_rx(Armored_lift_cmd_t *out);
+
+/** 0x154 双路舵机命令。 */
+typedef struct {
+    uint8_t enable;       // 0 保持上次脉宽，1 更新两路
+    uint16_t pulse1_us;   // 500～1500 μs
+    uint16_t pulse2_us;
+} Armored_servo_cmd_t;
+
+/**
+ * @brief 底盘板通过 CAN1 向云台板发送双路舵机命令（0x154）。
+ * @param cmd enable 为 1 时两路脉宽均须在 500～1500 μs 内，为 0 时请求保持原脉宽。
+ * @return 提交成功返回 0，参数无效或提交失败返回 1。
+ */
+uint8_t app_chassis_armored_servo_cmd_tx(const Armored_servo_cmd_t *cmd);
+
+/**
+ * @brief 云台板读取最近一次有效的双路舵机命令（0x154），不检查超时。
+ * @param out 接收命令快照。enable 为 0 时应跳过 PWM 更新，保持上次脉宽。
+ * @return 已收到有效帧返回 1，未收到时清零输出并返回 0，空指针返回 0。
+ */
+uint8_t app_gimbal_armored_servo_cmd_rx(Armored_servo_cmd_t *out);
+
+/** 0x165 扩展帧，DLC=8。小端 int16_t， [0..1] Yaw 增量、[2..3] Pitch 增量（mrad），
+ *  [4..5] 底盘角速度（mrad/s），[6..7] 预留。解包后使用 rad 和 rad/s。 */
+typedef struct {
+    float yaw_delta_rad;    // Yaw 角度增量，rad，编码器增大为正
+    float pitch_delta_rad;  // Pitch 角度增量，rad，低头为正
+    float chassis_wz;       // 底盘角速度，rad/s，逆时针为正
+} Armored_pc_cmd_t;
+
+/**
+ * @brief 获取并消费一帧新的小电脑控制命令。
+ * @param out 接收小电脑控制命令。
+ * @return 1 表示取得新命令，0 表示无新命令或参数无效。
+ * @note 只保留最新一帧，成功读取后清除更新标志。返回 0 时不修改 out。
+ *       仅在返回 1 时使用角度增量。此接口不判断通信超时或控制授权。
+ */
+uint8_t app_armored_pc_cmd_take(Armored_pc_cmd_t *out);
+
+/** 0x163 角度反馈，DLC=8。小端 float32，[0..3] Yaw，[4..7] Pitch，单位 rad。 */
+typedef struct {
+    float yaw_rad;    // Yaw 世界系角度，rad，编码器增大为正
+    float pitch_rad;  // Pitch 相对机械中心角度，rad，低头为正
+} Armored_pc_feedback_t;
+
+/**
+ * @brief 云台板向小电脑发送实际角度反馈。
+ * @param feedback 云台相对机械中心的实际角度。
+ * @return 0 表示提交成功，1 表示参数无效或提交失败。
+ */
+uint8_t app_gimbal_armored_pc_feedback_tx(const Armored_pc_feedback_t *feedback);
+
+/**
+ * @brief 清除小电脑缓存命令及更新标志。
+ * @note 用于控制模式切换，避免执行旧命令。
+ */
+void app_armored_pc_cmd_clear(void);
+
 #endif
