@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>USB 实验台 · RoboMaster 开发板 C 型</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --paper:#f4f6f5; --surface:#fff; --ink:#153039; --soft:#4b636a; --rule:#cedbd9;
+  --flow:#006e66; --flow-tint:#def3ec; --out:#155596; --out-tint:#e5f0fd;
+  --warn:#9d4507; --warn-tint:#fff0da; --track:#e4eceb;
+  --mono:"Cascadia Code",Consolas,"Microsoft YaHei",monospace;
+}
+@media(prefers-color-scheme:dark) {
+  :root {
+    --paper:#111d21; --surface:#18292f; --ink:#edf5f4; --soft:#afc7cd; --rule:#345058;
+    --flow:#67ddc8; --flow-tint:#153f3f; --out:#8bc4ff; --out-tint:#1c3b56;
+    --warn:#ffb577; --warn-tint:#492b18; --track:#31464d;
+  }
+}
+* {box-sizing:border-box}
+body {margin:0;background:var(--paper);color:var(--ink);font:16px/1.75 "Segoe UI","Microsoft YaHei","PingFang SC",sans-serif}
+main {max-width:960px;margin:auto;padding:40px 24px}
+h1,h2,p {margin:0}
+h1 {font-size:clamp(1.95rem,5vw,3rem);letter-spacing:-.035em;line-height:1.3;margin:8px 0 12px}
+h2 {font-size:clamp(1.22rem,3vw,1.6rem);line-height:1.45}
+header p,section>p,footer {color:var(--soft);max-width:49em}
+header small,.index {font:600 .83rem/1.4 var(--mono);letter-spacing:.075em;color:var(--flow)}
+nav,.picks,.row,.actions {display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+nav {margin-top:18px;gap:8px 22px}
+a {color:var(--flow);text-underline-offset:5px}
+section {border-top:1px solid var(--rule);margin:32px 0;padding-top:24px}
+section h2 {display:flex;align-items:baseline;gap:14px;margin-bottom:6px}
+section>p {font-size:.96rem;margin-bottom:16px}
+.field {background:var(--surface);border-radius:14px;padding:clamp(15px,3vw,26px)}
+.row {justify-content:space-between}
+.row label {font-weight:600}
+output,b,code,.packets,.label {font-variant-numeric:tabular-nums}
+code,.label {font: .92em var(--mono);overflow-wrap:anywhere}
+button {background:var(--surface);border:1px solid var(--rule);color:var(--ink);border-radius:7px;font:inherit;font-size:.91rem;min-height:40px;padding:6px 13px;cursor:pointer}
+button:hover {border-color:var(--flow);background:var(--flow-tint)}
+button:focus-visible,a:focus-visible,input:focus-visible {outline:3px solid var(--out);outline-offset:3px}
+button[aria-pressed=true],.primary {background:var(--flow);color:var(--surface);border-color:var(--flow);font-weight:600}
+button[aria-pressed=true]::before {content:"✓ "}
+button:disabled {opacity:.55;cursor:default}
+input {width:100%;margin:9px 0 13px;min-height:26px;accent-color:var(--flow)}
+.num {font:600 1.2rem var(--mono);color:var(--flow)}
+.path {display:grid;grid-template-columns:1fr auto 1fr auto 1.18fr;gap:12px;align-items:center;margin:18px 0}
+.path>div:not(.fork),.fork>div {padding:13px;background:var(--paper);border-radius:8px}
+.path small,.path strong {display:block}
+.path small {color:var(--soft)}
+.path strong {font:600 clamp(1.06rem,2.2vw,1.5rem)/1.5 var(--mono)}
+.arrow {color:var(--soft);text-align:center;font: .87rem var(--mono)}
+.arrow span {font-size:1.55rem;display:block}
+.fork {display:grid;gap:6px}
+#usbBox,.note {color:var(--flow);background:var(--flow-tint)}
+#usbBox.bad,.note.bad {color:var(--warn);background:var(--warn-tint)}
+#usbBox small {color:inherit}
+.note {font-size:.94rem;padding:11px 14px;border-radius:7px;margin-top:14px;overflow-wrap:anywhere}
+.trace {margin-top:18px;display:grid;gap:9px}
+.tx-batch {display:flex;gap:12px;align-items:center;border-top:1px solid var(--rule);padding-top:9px;flex-wrap:wrap}
+.tx-batch .label {width:118px;color:var(--soft);font-size:.85rem}
+.packets {display:flex;gap:6px;flex-wrap:wrap;font:600 .94rem/1.45 var(--mono)}
+.packets span {background:var(--out-tint);color:var(--out);border-radius:5px;padding:8px 12px;text-align:center}
+.packets .short {background:var(--flow-tint);color:var(--flow)}
+.packets .zlp {background:var(--warn-tint);color:var(--warn)}
+.legend {font-size:.85rem;color:var(--soft);margin-top:13px}
+.twin {display:grid;grid-template-columns:1fr 1fr;gap:24px}
+.twin h3 {margin:0;font-size:1rem}
+.twin p {font-size:.89rem;color:var(--soft);margin:8px 0}
+.bar {height:19px;border-radius:5px;background:var(--track);overflow:hidden;display:flex}
+.bar span {background:var(--out);width:0%}
+#txBar {background:var(--flow)}
+#flightBar {background:repeating-linear-gradient(115deg,var(--warn) 0 5px,var(--warn-tint) 5px 8px)}
+.group {border-top:1px solid var(--rule);display:grid;grid-template-columns:130px 1fr;gap:10px;padding:12px 0;align-items:center}
+.group>span {font-size:.9rem;color:var(--soft)}
+details {margin-top:15px}
+summary {cursor:pointer;color:var(--flow)}
+ol {padding-left:1.5em;font-size:.95rem}
+footer {font-size:.85rem}
+@media(max-width:680px) {
+  main {padding:22px 14px}
+  .twin {grid-template-columns:1fr;gap:10px}
+  .group {grid-template-columns:1fr;gap:6px}
+  .path {grid-template-columns:1fr auto 1fr;gap:7px}
+  .path>div:not(.fork),.fork>div {padding:9px}
+  .fork {grid-column:1/-1;grid-template-columns:1fr 1fr}
+  .arrow:nth-child(4) {grid-column:1/-1}
+  .arrow:nth-child(4) span {transform:rotate(90deg);line-height:1}
+  button {min-height:44px}
+}
+@media(max-width:390px) {
+  .path strong {font-size:.88rem}
+  .path small,.arrow {font-size:.77rem}
+  button {padding:6px 9px}
+}
+@media print {nav,.actions,.picks,input,button {display:none} section {break-inside:avoid} main {padding:0}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <small>BNGU &nbsp; / &nbsp; STM32F407 &nbsp; / &nbsp; USB FS</small>
+  <h1>USB 实验台</h1>
+  <p>从一个分频数，到一包数据，再到两个队列。下面的三个实验彼此独立，全部在本地计算，不访问串口，也不改动固件。</p>
+  <nav aria-label="实验导航"><a href="#clock">01 时钟树</a><a href="#packet">02 分包</a><a href="#queue">03 队列与背压</a></nav>
+</header>
+<noscript>请在浏览器中允许本地 JavaScript 以运行交互实验。</noscript>
+<section id="clock">
+  <h2><span class="index">01</span>改 Q，哪一路时钟会变？</h2>
+  <p>主 PLL 的 M、N、P 固定为 6、168、2。试着比较原工程的 Q = 4 和当前的 Q = 7。</p>
+  <div class="field">
+    <div class="row"><label for="q">PLLQ 分频系数</label><output for="q" class="num" id="qVal">7</output></div>
+    <input type="range" min="2" max="15" value="7" id="q">
+    <div class="picks"><button data-q="4">原配置 4</button><button data-q="7">本分支 7</button></div>
+    <div class="path">
+      <div><small>外部晶振 HSE</small><strong>12 MHz</strong></div>
+      <div class="arrow">÷6 ×168<span>→</span></div>
+      <div><small>PLL 的 VCO</small><strong>336 MHz</strong></div>
+      <div class="arrow"><span>→</span></div>
+      <div class="fork">
+        <div><small>CPU · ÷2</small><strong>168 MHz</strong></div>
+        <div id="usbBox"><small>USB · ÷<span id="divider">7</span></small><strong id="usbMHz">48 MHz</strong></div>
+      </div>
+    </div>
+    <p class="note" id="clockMsg" aria-live="polite"></p>
+  </div>
+</section>
+<section id="packet">
+  <h2><span class="index">02</span>要返回多少个包？</h2>
+  <p>假设发送队列最初为空，设备一次写入所选长度，之后不再追加。每一行是一次 ST 提交，每个色块是一个 IN 数据包。</p>
+  <div class="field">
+    <div class="row"><label for="n">一次写入 TX</label><output for="n" class="num" id="nVal">257 B</output></div>
+    <input type="range" id="n" min="1" max="1024" value="257">
+    <div class="picks" id="choices" aria-label="常用字节数"></div>
+    <div class="trace" id="trace"></div>
+    <p class="legend">64 B 为满包，1～63 B 为短包。ZLP 的载荷是 0 B。色块只表示先后，不按长度缩放。</p>
+    <p class="note" id="packetMsg" aria-live="polite"></p>
+  </div>
+</section>
+<section id="queue">
+  <h2><span class="index">03</span>接收队列满了，数据去哪儿？</h2>
+  <p>先点“填满 RX”，再读 63 B 并执行服务。最后多读 1 B，再执行一次服务，观察何时允许下一笔 OUT。</p>
+  <div class="field">
+    <div class="twin">
+      <div>
+        <div class="row"><h3>板子接收 RX</h3><output class="num" id="rxVal"></output></div>
+        <div class="bar" aria-hidden="true"><span id="rxBar"></span></div>
+        <p id="rxDesc"></p>
+      </div>
+      <div>
+        <div class="row"><h3>板子发送 TX</h3><output class="num" id="txVal"></output></div>
+        <div class="bar" aria-hidden="true"><span id="flightBar"></span><span id="txBar"></span></div>
+        <p id="txDesc"></p>
+      </div>
+    </div>
+    <div class="group"><span>主机发 OUT</span><div class="actions">
+      <button data-action="out" class="primary">发 64 B</button><button data-action="ping">发 PING + LF</button><button data-action="fill">填满 RX</button>
+    </div></div>
+    <div class="group"><span>板子主循环</span><div class="actions">
+      <button data-action="read63">读 63 B</button><button data-action="read1">读 1 B</button><button data-action="service">执行服务</button><button data-action="echo" class="primary">回显一步</button>
+    </div></div>
+    <div class="group"><span>主机取 IN</span><div class="actions">
+      <button data-action="in" class="primary">取下一包</button>
+    </div></div>
+    <div class="group"><span>总线事件</span><div class="actions">
+      <button data-action="sleep" id="sleep">挂起</button><button data-action="reset">复位并重新配置</button>
+    </div></div>
+    <p class="note" id="event" aria-live="polite"></p>
+    <details>
+      <summary>再试一次 64 B 的发送</summary>
+      <ol>
+        <li>复位并重新配置，发 64 B，再点“回显一步”。它从 RX 搬到 TX，随后执行一次服务。</li>
+        <li>点“取下一包”。主机已经取到 64 B，但斜纹标出的在途部分还没释放。</li>
+        <li>再取一次，主机读到 ZLP。发送完成回调才释放 64 B。改发五字节的 PING + LF，看看少了哪一步。</li>
+      </ol>
+    </details>
+    <p class="legend">模型从已配置状态开始。只模拟字节数、端点是否开放及完成时机。“读”代表普通业务消费，“回显一步”代表实验固件。两者共用一个 RX，在真实应用中应约定唯一消费者。没有模拟重试时序、总线带宽或主机缓存。</p>
+  </div>
+</section>
+<footer>模型参数取自本工程的 bsp_usb_cdc.c 和 ST CDC 类。队列各 1024 B，最大提交 256 B，全速批量端点最大包长 64 B。</footer>
+</main>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+const PACKET = 64, BATCH = 256, CAPACITY = 1024;
+function say(id, text, warn = false) {
+  el(id).textContent = text;
+  el(id).classList.toggle("bad", warn);
+}
+function selectPreset(key, value) {
+  document.querySelectorAll("[data-" + key + "]").forEach(button => {
+    button.setAttribute("aria-pressed", String(Number(button.dataset[key]) === value));
+  });
+}
+function drawClock() {
+  const q = el("q").valueAsNumber;
+  const mhz = 12 / 6 * 168 / q;
+  el("qVal").textContent = el("divider").textContent = q;
+  el("usbMHz").textContent = Number(mhz.toFixed(2)) + " MHz";
+  el("usbBox").classList.toggle("bad", mhz !== 48);
+  selectPreset("q", q);
+  say("clockMsg", mhz === 48
+    ? "分频正确。USB 获得 48 MHz。实际还要保证晶振精度，全速链路速率为 12 Mbit/s。"
+    : "USB 时钟" + (mhz > 48 ? "过高" : "过低") + "。CPU 仍是 168 MHz。试试用 336 除以 48 来找 Q。",
+    mhz !== 48);
+}
+function drawPackets() {
+  const n = el("n").valueAsNumber;
+  el("nVal").textContent = n + " B";
+  selectPreset("n", n);
+  el("trace").replaceChildren();
+  let batches = 0, data = 0, zeros = 0;
+  for (let left = n; left > 0; left -= BATCH) {
+    const len = Math.min(left, BATCH);
+    const row = document.createElement("div");
+    const label = document.createElement("span");
+    const boxes = document.createElement("div");
+    row.className = "tx-batch";
+    label.className = "label";
+    label.textContent = "第 " + (++batches) + " 笔 · " + len + " B";
+    boxes.className = "packets";
+    row.append(label, boxes);
+    for (let count = len; count >= 0; count -= PACKET) {
+      const box = document.createElement("span");
+      const bytes = Math.min(count, PACKET);
+      box.className = !bytes ? "zlp" : bytes === PACKET ? "full" : "short";
+      box.textContent = bytes ? bytes + " B" : "ZLP";
+      boxes.append(box);
+      if (bytes) ++data;
+      else ++zeros;
+    }
+    el("trace").append(row);
+  }
+  say("packetMsg", batches + " 笔提交，" + data + " 个有载荷的包，" + zeros
+    + " 个 ZLP。应用共收到 " + n + " B。" + (zeros
+      ? "每笔恰好填满末包时，当前 ST 类会补一个 ZLP。"
+      : "这一笔以短包结束，无需 ZLP。"));
+}
+for (const n of [5, 63, 64, 65, 255, 256, 257, 1024]) {
+  const button = document.createElement("button");
+  button.textContent = n + " B";
+  button.dataset.n = n;
+  el("choices").append(button);
+}
+for (const [key, draw] of [["q", drawClock], ["n", drawPackets]]) {
+  el(key).addEventListener("input", draw);
+  document.querySelectorAll("[data-" + key + "]").forEach(button => {
+    button.addEventListener("click", () => {
+      el(key).value = button.dataset[key];
+      draw();
+    });
+  });
+  draw();
+}
+
+function fresh() {
+  return {rx:0, tx:0, flight:0, left:0, armed:true, paused:false};
+}
+let s = fresh();
+function queueView(message, warn = false) {
+  const free = CAPACITY - s.rx;
+  const out = s.paused ? "挂起" : s.armed ? "已开放" : "暂停，回复 NAK";
+  const next = !s.flight ? "无在途数据" : "在途 " + s.flight + " B，下包 "
+    + (s.left ? Math.min(s.left, PACKET) + " B" : "ZLP");
+  el("rxVal").textContent = s.rx + " / 1024 B";
+  el("txVal").textContent = s.tx + " / 1024 B";
+  el("rxDesc").textContent = "空闲 " + free + " B · OUT " + out;
+  el("txDesc").textContent = "等待 " + (s.tx - s.flight) + " B · " + next;
+  el("rxBar").style.width = s.rx / CAPACITY * 100 + "%";
+  el("flightBar").style.width = s.flight / CAPACITY * 100 + "%";
+  el("txBar").style.width = (s.tx - s.flight) / CAPACITY * 100 + "%";
+  el("sleep").textContent = s.paused ? "恢复" : "挂起";
+  say("event", message, warn);
+}
+function serve() {
+  const events = [];
+  if (!s.armed && CAPACITY - s.rx >= PACKET) {
+    s.armed = true;
+    events.push("空闲至少 64 B，重新开放 OUT。");
+  }
+  if (s.tx && !s.flight) {
+    s.flight = s.left = Math.min(s.tx, BATCH);
+    events.push("已提交 " + s.flight + " B，等待主机发起 IN。");
+  }
+  if (!events.length && !s.armed) events.push("空闲不足 64 B，OUT 仍暂停。");
+  if (!events.length) events.push(s.flight ? "在途数据尚未完成，等待主机取包。" : "服务完成，当前没有待发数据。");
+  return events.join("");
+}
+function act(action) {
+  if (action === "reset") {
+    s = fresh();
+    return queueView("总线复位并重新选择配置 1。旧队列与在途状态已清空，OUT 已开放。");
+  }
+  if (action === "sleep") {
+    s.paused = !s.paused;
+    return queueView(s.paused ? "已挂起，保留队列与在途状态。可以恢复或直接复位。"
+      : "已恢复之前的配置。队列和在途状态保持不变。", s.paused);
+  }
+  if (s.paused) return queueView("总线挂起中。先恢复，或复位并重新配置。", true);
+  if (["out", "ping", "fill"].includes(action)) {
+    if (!s.armed) return queueView("NAK。本次没有写入。读出足够的字节，再运行服务重新开放 OUT。", true);
+    const free = CAPACITY - s.rx;
+    const n = action === "fill" ? Math.floor(free / PACKET) * PACKET : action === "out" ? PACKET : 5;
+    s.rx += n;
+    s.armed = CAPACITY - s.rx >= PACKET;
+    return queueView("收到 " + n + " B。" + (s.armed ? "已准备好下一个 OUT 包。"
+      : "余量不足一整包，暂停 OUT。继续发包可以观察 NAK。"));
+  }
+  if (action === "read1" || action === "read63") {
+    const n = Math.min(s.rx, action === "read1" ? 1 : 63);
+    s.rx -= n;
+    return queueView("业务读取了 " + n + " B。" + (s.armed ? "OUT 保持开放。"
+      : CAPACITY - s.rx >= PACKET ? "已有足够空间，仍需执行服务才能重新开放 OUT。" : "剩余空间仍不足一整包。"));
+  }
+  if (action === "service") return queueView(serve());
+  if (action === "echo") {
+    const n = Math.min(s.rx, CAPACITY - s.tx, PACKET);
+    s.rx -= n;
+    s.tx += n;
+    return queueView("从 RX 搬到 TX 共 " + n + " B。" + serve());
+  }
+  if (action === "in") {
+    if (!s.flight) return queueView("没有已提交的 IN 数据。请先发 OUT 并回显，或对排队的 TX 执行服务。", true);
+    const n = Math.min(s.left, PACKET);
+    s.left -= n;
+    if (s.left) return queueView("主机取走 64 B。本笔仍有 " + s.left + " B 待取，队头保持原位。");
+    if (n === PACKET) return queueView("末包恰好 64 B。ST 提交了 ZLP，等待主机再取一包才会完成。");
+    const released = s.flight;
+    s.tx -= released;
+    s.flight = 0;
+    return queueView("主机取走" + (n ? "短包 " + n + " B" : " ZLP")
+      + "。完成回调释放 TX 的 " + released + " B。" + (s.tx ? "剩余数据等下一轮服务提交。" : ""));
+  }
+}
+document.querySelectorAll("[data-action]").forEach(b => b.addEventListener("click", () => act(b.dataset.action)));
+queueView("已选择配置 1，OUT 已开放。向设备发送一包开始实验。");
+</script>
+</body>
+</html>

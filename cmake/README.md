@@ -23,6 +23,17 @@ cmake --build --preset SENTRY_Chassis_Debug
 - 通用 `Debug` 和 `Release` 仅供预设继承。命令行自行配置构建目录时须传入 `-DBNGU_TARGET=SENTRY_Gimbal` 等有效目标。不要通过额外编译参数重复定义两个宏。
 - 配置输出中的 `BNGU target` 和对应目录的 `CMakeCache.txt` 记录实际选择。STM32 扩展生成的 `.clangd` 仅用于本机索引。若编辑器高亮与构建不一致，检查 `CompilationDatabase` 是否指向当前的 `build/<预设名>`，并核对 C/C++ 扩展使用的 `compile_commands.json`。
 
+## J7 虚拟串口回显实验
+
+四个常规目标都会初始化 USB CDC。只验证 USB 收发时，在单独的构建目录启用回显，避免更改常规目标的缓存。
+
+```sh
+cmake --preset SENTRY_Chassis_Debug -B build/usb-cdc-echo -DBNGU_USB_CDC_ECHO=ON
+cmake --build build/usb-cdc-echo --parallel 4
+```
+
+输出为 `BNGU_USB_CDC_Echo.elf`，GNU Arm 工具链还会生成同名 HEX。该实验跳过机器人应用和 TIM14 控制启动。接线、烧录和 Python 校验见[上板实验](../docs/usb/04-lab.md)。使用现有 Keil 工程时，保留云台目标对仅底盘使用的 `app_sentry_chassis.c` 的排除设置。
+
 ## 配置文件
 
 应用通过 `Self_core/project_cfg.h` 读取当前目标。切换车组或板型时只切换预设或 Keil Target，无需改源码。

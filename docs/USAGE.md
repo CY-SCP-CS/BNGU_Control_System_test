@@ -2,6 +2,8 @@
 
 本文面向首次编译、配置和运行本项目的开发者。代码接口和 CAN 数据结构见 [API 参考](API_Reference.md)。
 
+J7 Micro USB 已接入 CDC 虚拟串口。首次使用建议从[USB 原理、驱动与上板教程](usb/README.md)开始。常规固件保留原有应用，不默认回显。独立回显实验会跳过机器人应用与 TIM14 控制启动。
+
 ## 1. 项目组成
 
 固件运行在 STM32F407 上。`Core` 和 `Drivers` 提供 CubeMX/HAL 基础；`Self_core/Bsp` 封装板级外设，`Self_core/Drv` 实现传感器、电机和协议驱动，`Self_core/App` 运行底盘、云台和系统控制，`Self_core/Lib` 提供通用算法。
@@ -41,7 +43,7 @@ cmake --build --preset SENTRY_Gimbal_Release --parallel 4
 
 Keil 工程中，CubeMX 生成的源文件统一放在 `Application/User/Core`、`Drivers/STM32F4xx_HAL_Driver` 和 `Drivers/CMSIS` 分组；`05_Core` 只保留头文件，`06_Startup` 保留启动汇编。`Self_core` 的应用和驱动保留在原有自定义分组中。不要把同一个 Core 或 HAL 源文件再次添加到其他分组，否则会产生大量 `L6200E: Symbol ... multiply defined` 链接错误。
 
-当前 `.ioc` 选择 `MDK-ARM V5.32`；需要更新 CMake 工程时，在 Project Manager 中切换到 CMake 后生成。生成完成后在 Keil 中重新加载工程并执行 `Rebuild all target files`，确保使用新的源文件列表。
+当前 `.ioc` 选择 `CMake`，固件包固定为 STM32Cube FW_F4 V1.28.3。保持此设置生成。仓库另行维护四个 Keil 目标，生成后可以直接重新加载现有工程并执行 `Rebuild all target files`。用 `python tests/usb/check_project.py` 核对两套工程，或按[重生成验证步骤](usb/02-board-and-cubemx.md)在临时副本上连续生成两次。
 
 新增 `Self_core` 源文件时同步维护根目录 `CMakeLists.txt` 和 `MDK-ARM/BNGU_Control_System.uvprojx`；当前两者均包含装甲车的关节和麦轮控制源文件。`Core/Src/syscalls.c`、`sysmem.c` 为 GCC 运行库适配，仅由 CMake 使用，无须加入 Keil。
 
@@ -51,7 +53,7 @@ Keil 工程中，CubeMX 生成的源文件统一放在 `Application/User/Core`�
 
 ## 3. 上电与启动
 
-启动顺序由 `Core/Src/main.c` 管理：HAL 和时钟初始化，初始化 CubeMX 外设，调用 `app_init()` 注册驱动及控制回调，再启动 TIM14 更新中断。主循环持续调用 `app_control_process()`。
+常规固件由 `Core/Src/main.c` 初始化 HAL、时钟、外设和 USB Device，调用 `app_init()` 注册驱动及控制回调，再启动 TIM14 更新中断。主循环依次执行 `app_control_process()` 和 `bsp_usb_cdc_process()`，无需等待电脑连接。
 
 TIM14 的控制周期为 1 ms。哨兵云台每周期先更新 IMU AHRS，再运行 yaw/pitch 控制；每 5 个周期运行一次 CAN 命令处理、底盘速度转发和发射机构控制（200 Hz）。哨兵底盘的控制入口为 1 kHz。裁判系统接收数据在底盘板的主循环处理。
 
@@ -151,6 +153,7 @@ VQF 低通初始化已改为显式就绪标记，避免依赖 Keil 默认浮点�
 | BMI088 加速度计 CS | PA4 | GPIO 输出，低有效 | 独立片选；不是硬件 NSS |
 | BMI088 陀螺仪 CS | PB0 | GPIO 输出，低有效 | 独立片选；不是硬件 NSS |
 | USART1_TX / RX | PA9 / PB7 | AF7；TX / RX | VOFA+ 从 PA9 发出；PB7 当前配置但此应用未用于接收 |
+| USB_OTG_FS_DM / DP | PA11 / PA12 | AF10，片内全速 PHY | J7 Micro USB，固定设备模式。PA9 保留 USART1_TX，关闭 VBUS 检测 |
 | USART3_TX / RX | PC10 / PC11 | AF7；TX / RX | DBUS 接收使用 PC11；PC10 已配置但当前应用不发送 |
 | USART6_TX / RX | PG14 / PG9 | AF8；TX / RX | 裁判系统接收使用 PG9；PG14 已配置但当前应用不发送 |
 | 蜂鸣器 PWM | PD14 | TIM4_CH3，AF2 | 蜂鸣器驱动输出；运行时由 BSP 设置 PWM 频率 |
@@ -168,6 +171,7 @@ VQF 低通初始化已改为显式就绪标记，避免依赖 Keil 默认浮点�
 | SPI1 | 主机、双线全双工、8 bit、模式 3（CPOL 高、第二边沿采样）、软件 NSS、MSB first、分频 16；当前时钟配置下 SCK 为 5.25 MHz。 | DMA2_Stream0 / Channel 3：RX，外设到内存；DMA2_Stream3 / Channel 3：TX，内存到外设；均为高优先级、普通模式。 | SPI1：(1, 0)；RX DMA：(1, 0)；TX DMA：(0, 0) |
 | I2C3 | 400 kHz、7 位地址；IST8310 使用阻塞式寄存器读写。 | 无 | EXTI3：(0, 0) |
 | USART1 | 115200 baud，8N1；VOFA+ 使用 TX。 | 当前应用不使用 DMA | USART1：(0, 0) |
+| USB_OTG_FS | CDC ACM，12 Mbit/s，批量端点最大包长 64 B | 无，片内 FIFO | OTG_FS (2, 0) |
 | USART3 | 100000 baud，9 位字长、偶校验、1 停止位；DBUS 使用 RX。 | DMA1_Stream1 / Channel 4：RX，外设到内存，字节对齐、普通模式、低优先级。 | USART3 与 RX DMA：均为 (0, 0) |
 | USART6 | 115200 baud，8N1；裁判系统使用 RX。 | DMA2_Stream1 / Channel 5：RX，外设到内存，字节对齐、普通模式、低优先级。 | USART6：(0, 0) |
 
@@ -181,7 +185,7 @@ USART3 的“9 位字长 + 偶校验”是 STM32 HAL 的配置写法，其中字
 | TIM4_CH3 | PWM1，PSC=0，ARR=65535。 | PD14 蜂鸣器输出；应用/BSP 设置目标频率。 |
 | TIM10_CH1 | PWM1，PSC=0，ARR=2000；另启用基础定时中断。 | PF6 IMU 加热器；更新中断优先级 (0, 0)。 |
 
-系统时钟由 12 MHz HSE 经 PLL 配置为 168 MHz；APB1 为 42 MHz、APB2 为 84 MHz。若改动时钟树、定时器分频或 CubeMX 配置，应重新核算 CAN 波特率、SPI 频率和控制周期，并同步更新本文档。当前已启用 I2C3，本配置没有启用 ADC。
+系统时钟由 12 MHz HSE 经 PLL 配置为 168 MHz，APB1 为 42 MHz、APB2 为 84 MHz。PLLM=6、PLLN=168、PLLP=2、PLLQ=7，USB 时钟为 48 MHz。若改动时钟树、定时器分频或 CubeMX 配置，应重新核算 USB 时钟、CAN 波特率、SPI 频率和控制周期，并同步更新本文档。当前已启用 I2C3，本配置没有启用 ADC。
 
 连 CAN 时确认两端 CANH/CANL 对应、总线有合适终端电阻且波特率一致。项目 CAN 初始化使用标准帧；APP 板间 ID 和数据布局见 [API 参考的通信章节](API_Reference.md#21-底盘通信)。
 
