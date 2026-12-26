@@ -107,7 +107,6 @@ int main(void)
   MX_TIM4_Init();
   MX_I2C3_Init();
   MX_TIM2_Init();
-  MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
   app_init();
   bsp_tim_it_start(&htim14);
