@@ -47,7 +47,7 @@ static app_sentry_gimbal_pitch_ff_t s_pitch_ff = {
     .bias_lpf = {.cutoff_hz = 0.3f},
     .dynamic_lpf = {.cutoff_hz = 25.0f},
     .deadband = 0.05f,
-    .gain = 2000.0f,
+    .gain = 1000.0f,
     .limit = 1200.0f,
 };
 static app_sentry_gimbal_command_state_t s_command_state;
@@ -466,11 +466,11 @@ static void on_chassis_omega_feedback(uint32_t std_id, uint8_t *data,
 static void pid_init_all(void)
 {
     s_pitch_ff.current = 0.0f;
-    lib_pid_init(&s_pid_yaw_large, 29000.0f, 2000.0f, 7300.0f, 0.0f, 0.0f,
+    lib_pid_init(&s_pid_yaw_large, 35000.0f, 2000.0f, 7300.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
     lib_pid_init(&s_pid_yaw_small, 32000.0f, 2100.0f, 2100.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
-    lib_pid_init(&s_pid_pitch, 35000.0f, 1000.0f, 900.0f, 3800.0f, 0.0f,
+    lib_pid_init(&s_pid_pitch, 35000.0f, 1000.0f, 800.0f, 5000.0f, 0.0f,
                  5000.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
     //kp26000.0f ki1000.0f kd900.0f kff_g3800.0f max_ff_g5000.0f
     /* 拨弹轮前馈增益为 1，电流指令限幅为 ±3000。 */
