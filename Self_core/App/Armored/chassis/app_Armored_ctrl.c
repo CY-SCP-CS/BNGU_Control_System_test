@@ -136,6 +136,8 @@ static volatile mit_hold_cfg_t s_mit_hold_cfg = {
 };
 
 #define ARMORED_MIT_HOLD_MOVE_DURATION_S 1.0f
+#define ARMORED_PC_WZ_TIMEOUT_MS 100U
+#define ARMORED_PC_MAX_WZ_RAD_S  2.0f
 
 /** 上层控制状态及公共目标。 */
 typedef struct {
@@ -151,6 +153,7 @@ typedef struct {
     float target_vx;             // m/s
     float target_vy;             // m/s
     float target_wz;             // rad/s
+    uint8_t pc_rotation_active;
     armored_speed_ramp_t speed_ramp; //斜坡速度管理实例
 
 
@@ -278,6 +281,7 @@ void app_armored_ctrl_init(drv_imu_t *imu)
     if (!imu) {return;}
     armored_ahrs_init(imu);
     dbus = NULL;
+    s_ctrl.pc_rotation_active = 0U;
     drv_dbus_port_init();
     drv_game_controller_uart_init(&huart1);
     joint_motor_init();
@@ -462,6 +466,18 @@ static void armored_input_update(void)
 {
     Armored_read_dbus_data();
     armored_keymap_dbus_update(dbus, &s_cmd);
+
+    /* 进出 PC 档均丢弃旧帧，重新授权后只接受新命令。 */
+    const uint8_t active = s_cmd.valid && s_cmd.chassis.enable && s_cmd.source == ARMORED_SOURCE_PC;
+    if (active != s_ctrl.pc_rotation_active) {
+        app_armored_pc_cmd_clear();
+        s_ctrl.pc_rotation_active = active;
+    }
+    if (active) {
+        /* 左杆仍决定 vx、vy，PC 只接管旋转。 */
+        const float wz = app_armored_pc_chassis_wz(ARMORED_PC_WZ_TIMEOUT_MS);
+        s_cmd.chassis.wz = lib_clamp(wz, -ARMORED_PC_MAX_WZ_RAD_S, ARMORED_PC_MAX_WZ_RAD_S);
+    }
 }
 
 /**

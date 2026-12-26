@@ -767,6 +767,19 @@ uint8_t app_armored_pc_cmd_take(Armored_pc_cmd_t *out)
     return 1U;
 }
 
+float app_armored_pc_chassis_wz(uint32_t timeout_ms)
+{
+    const uint32_t irq_state = __get_PRIMASK();
+    __disable_irq();
+    if (s_pc_rx.received &&
+        (uint32_t)(bsp_tim_get_tick_ms() - s_pc_rx.last_rx_tick_ms) >= timeout_ms) {
+        s_pc_rx.received = 0U;
+    }
+    const int16_t wz_mrad_s = s_pc_rx.received ? (int16_t)armored_read_u16(s_pc_rx.data + 4) : 0;
+    __set_PRIMASK(irq_state);
+    return wz_mrad_s / 1000.0f;
+}
+
 void app_armored_pc_cmd_clear(void)
 {
     const uint32_t irq_state = __get_PRIMASK();

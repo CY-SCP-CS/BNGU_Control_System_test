@@ -350,6 +350,13 @@ typedef struct {
  */
 uint8_t app_armored_pc_cmd_take(Armored_pc_cmd_t *out);
 
+/**
+ * @brief 读取 0x165 中持续有效的底盘角速度，不消费云台增量。
+ * @param timeout_ms 从 CAN 接收时刻起算的有效期，单位 ms。
+ * @return 逆时针为正的角速度（rad/s），无帧或过期时返回零。
+ */
+float app_armored_pc_chassis_wz(uint32_t timeout_ms);
+
 /** 0x163 角度反馈，DLC=8。小端 float32，[0..3] Yaw，[4..7] Pitch，单位 rad。 */
 typedef struct {
     float yaw_rad;    // Yaw 世界系角度，rad，编码器增大为正

@@ -13,8 +13,10 @@
 #define DBUS_CHASSIS_DEADZONE  15.0f
 #define DBUS_GANTRY_DEADZONE   5.0f
 #define DBUS_GANTRY_MAX_SPEED_RPM 1000.0f  // 遥控器满杆时伸缩和升降的请求转速
-#define DBUS_SERVO_MIDDLE_US   500U
-#define DBUS_SERVO_DOWN_US     1500U
+#define DBUS_SERVO_P1_OPEN_US   500U
+#define DBUS_SERVO_P1_CLOSE_US     1300U
+#define DBUS_SERVO_P2_OPEN_US   800U
+#define DBUS_SERVO_P2_CLOSE_US     1500U
 #define DBUS_GIMBAL_DEADBAND   5.0f
 #define DBUS_YAW_RATE_DPS      175.0f
 #define DBUS_PITCH_RATE_DPS    (3500.0f * 360.0f / 8192.0f)
@@ -52,10 +54,12 @@ void armored_keymap_dbus_update(const drv_dbus_data_t *dbus, armored_cmd_t *out)
     }
 
     /* 这两项在小电脑模式下也由遥控器控制。 */
-    const uint16_t pulse = dbus->rc.s2 == DRV_DBUS_SWITCH_MIDDLE ? DBUS_SERVO_MIDDLE_US : DBUS_SERVO_DOWN_US;
+    uint16_t pulse1,pulse2;
+    if (dbus->rc.s2 == DRV_DBUS_SWITCH_MIDDLE){pulse1 = DBUS_SERVO_P1_OPEN_US; pulse2 = DBUS_SERVO_P2_OPEN_US;}
+    else{pulse1 = DBUS_SERVO_P1_CLOSE_US; pulse2 = DBUS_SERVO_P2_CLOSE_US;}
     out->servo.enable = 1U;
-    out->servo.pulse1_us = pulse;
-    out->servo.pulse2_us = pulse;
+    out->servo.pulse1_us = pulse1;
+    out->servo.pulse2_us = pulse2;
     out->chassis.enable = 1U;
     out->chassis.vx = DBUS_CHASSIS_MAX_MPS * linear_stick(dbus->rc.ch[3], DBUS_CHASSIS_DEADZONE);
     out->chassis.vy = -DBUS_CHASSIS_MAX_MPS * linear_stick(dbus->rc.ch[2], DBUS_CHASSIS_DEADZONE);
