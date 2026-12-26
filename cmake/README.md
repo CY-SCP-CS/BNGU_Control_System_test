@@ -7,6 +7,7 @@
 | SENTRY_Chassis | SENTRY_Chassis_Debug | SENTRY_Chassis_Release | 0 | 2 |
 | SENTRY_Gimbal | SENTRY_Gimbal_Debug | SENTRY_Gimbal_Release | 1 | 2 |
 | ARMORED_Chassis | ARMORED_Chassis_Debug | ARMORED_Chassis_Release | 0 | 0 |
+| ARMORED_Gimbal | ARMORED_Gimbal_Debug | ARMORED_Gimbal_Release | 1 | 0 |
 | NAVIGATION_Chassis | NAVIGATION_Chassis_Debug | NAVIGATION_Chassis_Release | 0 | 3 |
 
 例如，构建哨兵底盘调试固件时执行以下命令。

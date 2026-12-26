@@ -6,6 +6,9 @@
 #define SERVO_MIN_PULSE_US  500U
 #define SERVO_MAX_PULSE_US  1500U
 
+#define DRV_SERVO_P1_INITIAL_US   500U
+#define DRV_SERVO_P2_INITIAL_US  800U
+
 static uint16_t servo_clamp_pulse(uint16_t pulse_us)
 {
     if (pulse_us < SERVO_MIN_PULSE_US) {
@@ -19,7 +22,7 @@ static uint16_t servo_clamp_pulse(uint16_t pulse_us)
 
 void drv_servo_port_init(void)
 {
-    drv_servo_port_set_pulse(SERVO_MIN_PULSE_US, SERVO_MIN_PULSE_US);
+    drv_servo_port_set_pulse(DRV_SERVO_P1_INITIAL_US, DRV_SERVO_P2_INITIAL_US);
     bsp_tim_pwm_start(&htim1, TIM_CHANNEL_1);
     bsp_tim_pwm_start(&htim1, TIM_CHANNEL_2);
 }
