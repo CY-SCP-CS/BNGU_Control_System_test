@@ -57,6 +57,8 @@ cmake-build-*/
 /tools/
 /test/
 /tests/*
+!/tests/usb/
+/tests/usb/**/__pycache__/
 !/tests/chassis/
 /tests/chassis/*
 !/tests/chassis/test_can_timeout.c
@@ -64,7 +66,8 @@ cmake-build-*/
 /tests/chassis/stubs/*
 !/tests/chassis/stubs/bsp_tim.h
 !/tests/chassis/stubs/main.h
-/docs/
+/docs/*
+!/docs/usb/
 MDK-ARM/BNGU_Control_System_Gimbal/
 
 # Vehicle-specific Keil outputs
