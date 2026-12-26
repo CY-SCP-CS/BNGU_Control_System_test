@@ -85,6 +85,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Bsp/bsp_spi.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Bsp/bsp_tim.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Bsp/bsp_uart.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Bsp/bsp_usb_cdc.c
 
     # ─── DRV ────────────────────────────────────────
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_buzzer/drv_buzzer.c
@@ -194,6 +195,18 @@ else()
     message(FATAL_ERROR "Missing or invalid BNGU_TARGET '${BNGU_TARGET}'. See cmake --list-presets.")
 endif()
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE CURRENT_BOARD=${board} CURRENT_ROBOT=${robot})
+option(BNGU_USB_CDC_ECHO "USB CDC loopback only, without robot application or TIM14 control" OFF)
+if(BNGU_USB_CDC_ECHO)
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE BNGU_USB_CDC_ECHO=1)
+    set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME BNGU_USB_CDC_Echo)
+    if(CMAKE_OBJCOPY)
+        add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
+            COMMAND ${CMAKE_OBJCOPY} -O ihex $<TARGET_FILE:${CMAKE_PROJECT_NAME}> BNGU_USB_CDC_Echo.hex
+            BYPRODUCTS BNGU_USB_CDC_Echo.hex
+            VERBATIM)
+    endif()
+    message(STATUS "USB CDC echo test enabled: robot application and TIM14 control disabled")
+endif()
 message(STATUS "BNGU target: ${BNGU_TARGET} (CURRENT_BOARD=${board}, CURRENT_ROBOT=${robot})")
 
 # Remove wrong libob.a library dependency when using cpp files

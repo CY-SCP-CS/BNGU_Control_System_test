@@ -24,6 +24,7 @@
 #include "spi.h"
 #include "tim.h"
 #include "usart.h"
+#include "usb_device.h"
 #include "gpio.h"
 
 /* Private includes ----------------------------------------------------------*/
@@ -32,6 +33,7 @@
 #include "app_control.h"
 #include "bsp_cfg.h"
 #include "bsp_tim.h"
+#include "bsp_usb_cdc.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -108,9 +110,12 @@ int main(void)
   MX_I2C3_Init();
   MX_TIM2_Init();
   MX_TIM1_Init();
+  MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
+#if !BNGU_USB_CDC_ECHO
   app_init();
   bsp_tim_it_start(&htim14);
+#endif
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -120,8 +125,12 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-
+#if BNGU_USB_CDC_ECHO
+    bsp_usb_cdc_echo_step();
+#else
     app_control_process();
+#endif
+    bsp_usb_cdc_process();
   }
   /* USER CODE END 3 */
 }
@@ -150,7 +159,7 @@ void SystemClock_Config(void)
   RCC_OscInitStruct.PLL.PLLM = 6;
   RCC_OscInitStruct.PLL.PLLN = 168;
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
-  RCC_OscInitStruct.PLL.PLLQ = 4;
+  RCC_OscInitStruct.PLL.PLLQ = 7;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {
     Error_Handler();
