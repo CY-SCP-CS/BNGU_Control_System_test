@@ -60,16 +60,22 @@ static void mecnum_feedback(uint32_t std_id, uint8_t *data, uint8_t len)
     cur->has_feedback = 1U;
 }
 
-static void mecanum_pid_init(void){
+/** 四轮共用速度环参数，各自维护积分和误差状态。 */
+static void mecanum_pid_init(void)
+{
+    const float kp = 42.0f;
+    const float ki = 16.0f;
+    const float kd = 0.0f;
+    const float max_iout = 500.0f;
+    lib_pid_t *const pids[] = {
+        &MOTOR_DRIVE_FL.pid, &MOTOR_DRIVE_RL.pid,
+        &MOTOR_DRIVE_FR.pid, &MOTOR_DRIVE_RR.pid,
+    };
 
-    lib_pid_init(&MOTOR_DRIVE_FL.pid,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,
-                    DRV_MOTOR_M3508_CURRENT_MIN ,DRV_MOTOR_M3508_CURRENT_MAX , 0.0f);
-    lib_pid_init(&MOTOR_DRIVE_RL.pid,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,
-                    DRV_MOTOR_M3508_CURRENT_MIN ,DRV_MOTOR_M3508_CURRENT_MAX , 0.0f);
-    lib_pid_init(&MOTOR_DRIVE_FR.pid,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,
-                    DRV_MOTOR_M3508_CURRENT_MIN ,DRV_MOTOR_M3508_CURRENT_MAX , 0.0f);
-    lib_pid_init(&MOTOR_DRIVE_RR.pid,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,
-                    DRV_MOTOR_M3508_CURRENT_MIN ,DRV_MOTOR_M3508_CURRENT_MAX , 0.0f);
+    for (size_t i = 0; i < sizeof(pids) / sizeof(pids[0]); ++i) {
+        lib_pid_init(pids[i], kp, ki, kd, 0.0f, 0.0f, 0.0f, 0.0f,
+                     DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, max_iout);
+    }
 }
 
 static void mecanum_can_init(void)
@@ -359,4 +365,36 @@ uint8_t mecanum_feedback_is_fresh(void)
 
     __set_PRIMASK(irq_state);
     return fresh;
+}
+
+/** 底盘航向控制参数 */
+typedef struct {
+    float kp;             // 比例系数，1/s
+    float deadzone_deg;   // 角度死区，°
+    float max_wz;         // 最大角速度，rad/s
+} mecanum_heading_cfg_t;
+
+static volatile mecanum_heading_cfg_t s_heading_cfg = {
+    .kp = 3.0f,
+    .deadzone_deg = 1.0f,
+    .max_wz = 2.0f,
+};
+
+float mecanum_heading_ctrl(float error_deg)
+{
+    if (!isfinite(error_deg)) {
+        return 0.0f;
+    }
+
+    const float deadzone = s_heading_cfg.deadzone_deg;
+
+    if (fabsf(error_deg) <= deadzone) {return 0.0f;}
+
+    error_deg -= copysignf(deadzone, error_deg);  //**取第一个参数的绝对值，赋予第二个参数的符号。
+
+    const float wz = s_heading_cfg.kp *lib_deg_to_rad(error_deg);
+
+    const float max_wz = s_heading_cfg.max_wz;
+
+    return lib_clamp(wz, -max_wz, max_wz);
 }

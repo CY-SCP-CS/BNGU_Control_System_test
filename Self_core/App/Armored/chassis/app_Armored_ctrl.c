@@ -3,16 +3,17 @@
  * @brief   重装底盘状态机、目标生成及关节与麦轮协调控制。
  */
 #include "app_Armored_ctrl.h"
-#include "App/Armored/chassis/app_Armored_cmd.h"
+#include "../app_Armored_cmd.h"
 #include "drv_imu.h"
 #include "Drv/Drv_dbus/drv_dbus.h"
 #include "Drv/Drv_game_controller/drv_game_controller.h"
 #include "Drv/Drv_power_measure/drv_power_measure.h"
 #include "App/Armored/chassis/app_Armored_joint.h"
 #include "App/Armored/chassis/app_Armored_mecanum.h"
+#include "App/common/communication/app_gimbal_comm.h"
 #include "Config/armored/armored_cfg.h"
 #include "App/Armored/chassis/app_Armored_super_cap.h"
-#include "App/Armored/chassis/app_Armored_keymap.h"
+#include "../app_Armored_keymap.h"
 #include "Bsp/bsp_tim.h"
 #include "Lib/Lib_math/lib_math.h"
 #include "drv_vofa.h"
@@ -31,6 +32,7 @@ typedef enum {
 typedef enum {
     JOINT_MODE_VMC = 0,   // VMC 高度及姿态控制
     JOINT_MODE_POSITION, // 关节位置控制
+    JOINT_MODE_MIT_HOLD,      // MIT 定角支撑
 } joint_normal_mode_t;
 
 /** VMC 关节控制子状态。 */
@@ -105,8 +107,42 @@ typedef struct {
     float vy;  // 斜坡输出的左向速度，m/s
 } armored_speed_ramp_t;
 
+/** 底盘任务调度状态 */
+typedef struct {
+    uint8_t can1_phase;     // CAN1 4ms 调度相位
+    uint8_t servo_ticks;    // 舵机 20ms 分频计数
+
+    /* CAN2 调度 */
+    uint8_t can2_phase;       // CAN2 4ms 调度相位
+    uint8_t joint_send_count; // 关节左右交替发送计数
+} armored_scheduler_t;
+
+typedef enum {
+    MIT_HOLD_WAIT_FEEDBACK = 0,
+    MIT_HOLD_DAMPING,
+    MIT_HOLD_POSITION,
+} mit_hold_mode_t;
+
+typedef struct {
+    float kp;
+    float kd;
+    float pos_rad[4];  // FL、RL、FR、RR
+} mit_hold_cfg_t;
+
+static volatile mit_hold_cfg_t s_mit_hold_cfg = {
+    .kp = 100.0f,
+    .kd = 3.0f,
+    .pos_rad = {-1.0f, 1.0f, 1.0f, -1.0f},
+};
+
+#define ARMORED_MIT_HOLD_MOVE_DURATION_S 1.0f
+#define ARMORED_PC_WZ_TIMEOUT_MS 100U
+#define ARMORED_PC_MAX_WZ_RAD_S  2.0f
+
 /** 上层控制状态及公共目标。 */
 typedef struct {
+    armored_control_source_t source;      // 当前控制源
+
     armored_behavior_t behavior; // 当前执行 NORMAL 或 ACTION
 
     normal_mode_t normal_mode;   // NORMAL 的模式和子状态
@@ -117,14 +153,18 @@ typedef struct {
     float target_vx;             // m/s
     float target_vy;             // m/s
     float target_wz;             // rad/s
+    uint8_t pc_rotation_active;
     armored_speed_ramp_t speed_ramp; //斜坡速度管理实例
 
 
     normal_vmc_control_t normal_vmc;
     normal_mit_control_t normal_mit;
+    mit_hold_mode_t mit_hold_mode;
 
     uint32_t idle_time_ms;       // 日常站立的连续空闲时间
     uint32_t state_time_ms;      // 当前正在执行的子状态耗时
+
+    armored_scheduler_t scheduler;  //底盘can1任务调度
 } armored_ctrl_t;
 
 static armored_ctrl_t s_ctrl; //总状态机实例
@@ -241,13 +281,15 @@ void app_armored_ctrl_init(drv_imu_t *imu)
     if (!imu) {return;}
     armored_ahrs_init(imu);
     dbus = NULL;
+    s_ctrl.pc_rotation_active = 0U;
     drv_dbus_port_init();
     drv_game_controller_uart_init(&huart1);
     joint_motor_init();
     mecnum_init();
     app_armored_super_cap_init();
     s_ctrl.behavior = ARMORED_NORMAL;
-    s_ctrl.normal_mode.joint_mode = JOINT_MODE_VMC;
+    s_ctrl.normal_mode.joint_mode = JOINT_MODE_MIT_HOLD;
+    s_ctrl.mit_hold_mode = MIT_HOLD_WAIT_FEEDBACK;
     s_ctrl.normal_mode.vmc_state = JOINT_VMC_REST;
     s_ctrl.normal_mode.mit_state = NORMAL_MIT_FRONT_LIFT;
     s_ctrl.target_vx = 0.0f;
@@ -420,9 +462,325 @@ static void armored_speed_ramp_update(float dt)
     s_ctrl.speed_ramp.vy += dy * scale;
 }
 
+static void armored_input_update(void)
+{
+    Armored_read_dbus_data();
+    armored_keymap_dbus_update(dbus, &s_cmd);
+
+    /* 进出 PC 档均丢弃旧帧，重新授权后只接受新命令。 */
+    const uint8_t active = s_cmd.valid && s_cmd.chassis.enable && s_cmd.source == ARMORED_SOURCE_PC;
+    if (active != s_ctrl.pc_rotation_active) {
+        app_armored_pc_cmd_clear();
+        s_ctrl.pc_rotation_active = active;
+    }
+    if (active) {
+        /* 左杆仍决定 vx、vy，PC 只接管旋转。 */
+        const float wz = app_armored_pc_chassis_wz(ARMORED_PC_WZ_TIMEOUT_MS);
+        s_cmd.chassis.wz = lib_clamp(wz, -ARMORED_PC_MAX_WZ_RAD_S, ARMORED_PC_MAX_WZ_RAD_S);
+    }
+}
+
+/**
+ * @brief 根据云台反馈更新底盘跟随角速度。
+ * @return 底盘目标角速度，单位 rad/s，反馈无效时返回 0。
+ */
+static float armored_follow_gimbal_update(void)
+{
+    Armored_gimbal_feedback_t feedback = {0};
+
+    if (!app_chassis_armored_gimbal_feedback_rx(&feedback)) {return 0.0f;}
+
+    if (!feedback.yaw_ready || !feedback.imu_ready) {return 0.0f;}
+
+    return mecanum_heading_ctrl(feedback.yaw_relative_deg);
+}
+
+/** 更新底盘运动目标 */
+static void armored_chassis_target_update(void)
+{
+    if (!s_cmd.valid ||!s_cmd.chassis.enable ||
+        s_cmd.source == ARMORED_SOURCE_STOP) {
+
+        s_ctrl.target_vx = 0.0f;
+        s_ctrl.target_vy = 0.0f;
+        s_ctrl.target_wz = 0.0f;
+
+        s_ctrl.speed_ramp = (armored_speed_ramp_t){0};
+        return;
+        }
+
+    s_ctrl.target_vx = s_cmd.chassis.vx;
+    s_ctrl.target_vy = s_cmd.chassis.vy;
+
+    if (s_cmd.chassis.follow_gimbal) {
+        s_ctrl.target_wz = armored_follow_gimbal_update();
+    } else {
+        s_ctrl.target_wz = s_cmd.chassis.wz;
+    }
+}
+
+static void armored_gimbal_cmd_send(void)
+{
+    Armored_gimbal_cmd_t cmd = {0};
+
+    if (s_cmd.valid) {
+        switch (s_cmd.source) {
+        case ARMORED_SOURCE_DBUS:
+            cmd.source = ARMORED_CMD_SOURCE_DBUS;
+            cmd.enable = s_cmd.gimbal.enable;
+            cmd.mode = ARMORED_GIMBAL_MODE_WORLD_RATE;
+            cmd.yaw_target = s_cmd.gimbal.yaw_rate_dps;
+            cmd.pitch_target = s_cmd.gimbal.pitch_rate_dps;
+            break;
+
+        case ARMORED_SOURCE_PC:
+            cmd.source = ARMORED_CMD_SOURCE_PC;
+            cmd.enable = s_cmd.gimbal.enable;
+            cmd.mode = ARMORED_GIMBAL_MODE_WORLD_ANGLE;
+            break;
+
+        case ARMORED_SOURCE_STOP:
+        default:
+            break;
+        }
+    }
+
+    app_chassis_armored_gimbal_cmd_tx(&cmd);
+}
+
+static Armored_gantry_mode_t armored_gantry_mode_convert(
+    armored_gantry_mode_t mode)
+{
+    switch (mode) {
+    case ARMORED_GANTRY_RATE:
+        return ARMORED_GANTRY_MODE_RATE;
+
+    case ARMORED_GANTRY_POSITION:
+        return ARMORED_GANTRY_MODE_POSITION;
+
+    case ARMORED_GANTRY_STOP:
+    default:
+        return ARMORED_GANTRY_MODE_STOP;
+    }
+}
+
+static void armored_extension_cmd_send(void)
+{
+    Armored_extension_cmd_t cmd = {0};
+
+    if (s_cmd.valid &&(s_cmd.source == ARMORED_SOURCE_DBUS ||s_cmd.source == ARMORED_SOURCE_PC)) {
+        cmd.mode = armored_gantry_mode_convert(s_cmd.extension.mode);
+        cmd.speed_rpm = s_cmd.extension.speed_rpm;
+        cmd.target_count = s_cmd.extension.target_count;
+        cmd.max_speed_rpm = s_cmd.extension.max_speed_rpm;
+    }
+
+    app_chassis_armored_extension_cmd_tx(&cmd);
+}
+
+static void armored_lift_cmd_send(void)
+{
+    Armored_lift_cmd_t cmd = {0};
+
+    if (s_cmd.valid &&(s_cmd.source == ARMORED_SOURCE_DBUS ||s_cmd.source == ARMORED_SOURCE_PC)) {
+        cmd.mode = armored_gantry_mode_convert(s_cmd.lift.mode);
+        cmd.speed_rpm = s_cmd.lift.speed_rpm;
+        cmd.target_count = s_cmd.lift.target_count;
+    }
+
+    app_chassis_armored_lift_cmd_tx(&cmd);
+}
+
+static void armored_servo_cmd_send(void)
+{
+    Armored_servo_cmd_t cmd = {0};
+
+    if (s_cmd.valid &&(s_cmd.source == ARMORED_SOURCE_DBUS ||s_cmd.source == ARMORED_SOURCE_PC)) {
+        cmd.enable = s_cmd.servo.enable;
+        cmd.pulse1_us = s_cmd.servo.pulse1_us;
+        cmd.pulse2_us = s_cmd.servo.pulse2_us;
+    }
+
+    app_chassis_armored_servo_cmd_tx(&cmd);
+}
+
+/** CAN1 板间通信错峰调度，每 1ms 调用一次。 */
+static void armored_can1_schedule_1khz(void)
+{
+    ++s_ctrl.scheduler.can1_phase;
+    ++s_ctrl.scheduler.servo_ticks;
+
+    switch (s_ctrl.scheduler.can1_phase) {
+    case 1:
+        armored_gimbal_cmd_send();
+        break;
+
+    case 2:
+        armored_extension_cmd_send();
+        break;
+
+    case 3:
+        armored_lift_cmd_send();
+        break;
+
+    case 4:
+        if (s_ctrl.scheduler.servo_ticks >= 20U) {
+            s_ctrl.scheduler.servo_ticks = 0U;
+            armored_servo_cmd_send();
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    /* 4ms 调度周期复位 */
+    if (s_ctrl.scheduler.can1_phase >= 4U) {
+        s_ctrl.scheduler.can1_phase = 0U;
+    }
+}
+
+extern dm_joint_motor joint_FL, joint_RL, joint_FR, joint_RR;
+static dm_joint_motor *const s_hold_joints[4] = {&joint_FL, &joint_RL, &joint_FR, &joint_RR};
+
+static void armored_mit_set_gains(float kp, float kd)
+{
+    for (uint8_t i = 0U; i < 4U; ++i) {
+        s_hold_joints[i]->MIT_kp = isfinite(kp) && kp > 0.0f ? kp : 0.0f;
+        s_hold_joints[i]->MIT_kd = isfinite(kd) && kd > 0.0f ? kd : 0.0f;
+    }
+}
+
+/** 正式与临时入口共用的定角轨迹，目标顺序为 FL、RL、FR、RR。 */
+static void armored_mit_hold_step(uint8_t count, const float targets[4], float duration_s)
+{
+    if (duration_s == 0.0f) {
+        (void)joint_motor_MIT_mode_ctrl(count, JOINT_MOTOR_ALL,
+        targets[0], targets[1], targets[2], targets[3]);
+        return;
+    }
+
+    if (!joint_motor_is_enabled()) {
+        s_ctrl.mit_hold_mode = MIT_HOLD_WAIT_FEEDBACK;
+        (void)joint_motor_zero_torque_ctrl(count);
+        return;
+    }
+
+    const mit_hold_mode_t mode = s_hold_joints[0]->MIT_kp > 0.0f
+        ? MIT_HOLD_POSITION : MIT_HOLD_DAMPING;
+    if (mode != s_ctrl.mit_hold_mode) {
+        // 模式变化时用实际角度更新保持点，并清除上一次轨迹。
+        if (!joint_motor_MIT_mode_enter()) {
+            (void)joint_motor_zero_torque_ctrl(count);
+            return;
+        }
+        s_ctrl.mit_hold_mode = mode;
+    }
+
+    joint_motor_id_t mask = 0;
+    if (mode == MIT_HOLD_POSITION && !joint_motor_MIT_is_busy()) {
+        for (uint8_t i = 0U; i < 4U; ++i) {
+            if (isfinite(targets[i]) && targets[i] != s_hold_joints[i]->MIT_target_POS &&
+                isfinite(s_hold_joints[i]->dm_motor.feedback.POS)) {
+                mask |= 1U << i;
+            }
+        }
+        if (mask && !joint_motor_MIT_move_request(mask, duration_s)) {
+            mask = 0;
+        }
+    }
+
+    // 忙碌时用空掩码推进已受理的轨迹，结束后再受理最新目标。
+    (void)joint_motor_MIT_mode_ctrl(count, mask, targets[0], targets[1], targets[2], targets[3]);
+}
+
+/**
+ * @brief 每 4 ms 更新四关节 MIT 定角支撑，正常停车时继续保持支撑目标。
+ * @param count 关节发送计数，用于左右两侧交替发送。
+ */
+static void armored_mit_hold_control(uint8_t count)
+{
+    const mit_hold_cfg_t cfg = s_mit_hold_cfg;
+    armored_mit_set_gains(cfg.kp, cfg.kd);
+    armored_mit_hold_step(count, cfg.pos_rad, ARMORED_MIT_HOLD_MOVE_DURATION_S);
+}
+
+/** 底盘日常模式关节控制 */
+static void armored_joint_control(uint8_t count)
+{
+    if (s_ctrl.normal_mode.joint_mode != JOINT_MODE_MIT_HOLD) {
+        s_ctrl.mit_hold_mode = MIT_HOLD_WAIT_FEEDBACK;
+    }
+    switch (s_ctrl.normal_mode.joint_mode) {
+    case JOINT_MODE_MIT_HOLD:
+        armored_mit_hold_control(count);
+        break;
+
+    case JOINT_MODE_POSITION:
+        normal_MIT_state_execute(count);
+        break;
+
+    case JOINT_MODE_VMC:
+        normal_vmc_state_execute(count);
+        break;
+
+    default:
+        joint_motor_zero_torque_ctrl(count);
+        break;
+    }
+}
+
+/**
+ * @brief 底盘 CAN2 电机及超级电容错峰调度。
+ * @note 每 1ms 调用一次，关节与麦轮控制周期均为 4ms。
+ */
+static void armored_can2_schedule_1khz(void)
+{
+    ++s_ctrl.scheduler.can2_phase;
+
+    switch (s_ctrl.scheduler.can2_phase) {
+    case 1:
+        /* 关节控制，左右交替发送 */
+        armored_joint_control(s_ctrl.scheduler.joint_send_count++);
+        break;
+
+    case 2:
+        /* 更新超级电容控制参数并尝试发送 */
+        app_armored_super_cap_update_control(mecanum_feedback_is_fresh(), 1U);
+        app_armored_super_cap_tx_step();
+        break;
+
+    case 3:
+        /* 麦轮控制 */
+        mecanum_ctrl_body(s_ctrl.target_vx,s_ctrl.target_vy,s_ctrl.target_wz,0.0f);
+        break;
+
+    case 4:
+        /* 预留 */
+        break;
+
+    default:
+        break;
+    }
+
+    /* 4ms 调度周期复位 */
+    if (s_ctrl.scheduler.can2_phase >= 4U) {
+        s_ctrl.scheduler.can2_phase = 0U;
+    }
+}
+
 void app_armored_ctrl_1khz(void)
 {
+    /* 更新 IMU */
     armored_ahrs_update(0.001f);
+    /* 读取遥控器并生成整车命令 */
+    armored_input_update();
+    /* 更新底盘控制目标 */
+    armored_chassis_target_update();
+    /* CAN1 板间通信 */
+    armored_can1_schedule_1khz();
+    /* CAN2 通信 */
+    armored_can2_schedule_1khz();
     // TODO: 更新输入，按 4 ms 节拍执行状态机及关节、麦轮控制。
 }
 
@@ -433,12 +791,8 @@ void app_armored_ctrl_1khz(void)
 
 /* 临时调参直接复用底层电机实例。 */
 extern M3508_wheel_drive MOTOR_DRIVE_FL, MOTOR_DRIVE_RL, MOTOR_DRIVE_FR, MOTOR_DRIVE_RR;
-extern dm_joint_motor joint_FL, joint_RL, joint_FR, joint_RR;
 
 volatile armored_ctrl_temp_t armored_ctrl_temp = {
-    .wheel_kp = 42.0f,
-    .wheel_ki = 16.0f,
-    .wheel_max_iout = 500.0f,
     .joint_kp = 100.0f,
     .joint_kd = 3.0f,
     .joint_pos = {-1.0f, 1.0f, 1.0f, -1.0f}, // FL、RL、FR、RR，rad
@@ -458,15 +812,9 @@ volatile armored_ctrl_temp_t armored_ctrl_temp = {
 #define ARMORED_TEMP_DBUS_ANGULAR_MAX 2.0f // rad/s
 #define ARMORED_TEMP_DBUS_DEADZONE 15.0f   // 摇杆原始值
 
-typedef enum {
-    TEMP_MIT_WAIT_FEEDBACK = 0,
-    TEMP_MIT_DAMPING,
-    TEMP_MIT_POSITION,
-} temp_mit_mode_t;
 
 static uint8_t s_temp_divider;
 static uint8_t s_temp_send_count;
-static temp_mit_mode_t s_temp_mit_mode;
 
 void app_armored_ctrl_init_temp(drv_imu_t *imu)
 {
@@ -475,6 +823,11 @@ void app_armored_ctrl_init_temp(drv_imu_t *imu)
     drv_dbus_port_init();
     drv_game_controller_uart_init(&huart1);
     mecnum_init();
+    /* 四轮默认增益一致，临时入口用左前轮的初值填充 Watch 调参变量。 */
+    armored_ctrl_temp.wheel_kp = MOTOR_DRIVE_FL.pid.kp;
+    armored_ctrl_temp.wheel_ki = MOTOR_DRIVE_FL.pid.ki;
+    armored_ctrl_temp.wheel_kd = MOTOR_DRIVE_FL.pid.kd;
+    armored_ctrl_temp.wheel_max_iout = MOTOR_DRIVE_FL.pid.max_iout;
     joint_motor_init();
     app_armored_super_cap_init();
     if (ARMORED_TEMP_MIT_MOVE_DURATION_S == 0.0f) {
@@ -484,54 +837,9 @@ void app_armored_ctrl_init_temp(drv_imu_t *imu)
     s_temp_send_count = 0U;
     s_ctrl.normal_mode.joint_mode = JOINT_MODE_POSITION;
     normal_mit_steps_init();
-    s_temp_mit_mode = TEMP_MIT_WAIT_FEEDBACK;
+    s_ctrl.mit_hold_mode = MIT_HOLD_WAIT_FEEDBACK;
 }
 
-static void armored_mit_ctrl_temp(uint8_t count, dm_joint_motor *const joints[4])
-{
-    const float targets[4] = {
-        armored_ctrl_temp.joint_pos[0], armored_ctrl_temp.joint_pos[1],
-        armored_ctrl_temp.joint_pos[2], armored_ctrl_temp.joint_pos[3],
-    };
-    if (ARMORED_TEMP_MIT_MOVE_DURATION_S == 0.0f) {
-        (void)joint_motor_MIT_mode_ctrl(count, JOINT_MOTOR_ALL,
-                                       targets[0], targets[1], targets[2], targets[3]);
-        return;
-    }
-
-    if (!joint_motor_is_enabled()) {
-        s_temp_mit_mode = TEMP_MIT_WAIT_FEEDBACK;
-        (void)joint_motor_zero_torque_ctrl(count);
-        return;
-    }
-
-    const temp_mit_mode_t mode = joints[0]->MIT_kp > 0.0f
-        ? TEMP_MIT_POSITION : TEMP_MIT_DAMPING;
-    if (mode != s_temp_mit_mode) {
-        // 模式变化时用实际角度更新保持点，并清除上一次轨迹。
-        if (!joint_motor_MIT_mode_enter()) {
-            (void)joint_motor_zero_torque_ctrl(count);
-            return;
-        }
-        s_temp_mit_mode = mode;
-    }
-
-    joint_motor_id_t mask = 0;
-    if (mode == TEMP_MIT_POSITION && !joint_motor_MIT_is_busy()) {
-        for (uint8_t i = 0U; i < 4U; ++i) {
-            if (isfinite(targets[i]) && targets[i] != joints[i]->MIT_target_POS &&
-                isfinite(joints[i]->dm_motor.feedback.POS)) {
-                mask |= 1U << i;
-            }
-        }
-        if (mask && !joint_motor_MIT_move_request(mask, ARMORED_TEMP_MIT_MOVE_DURATION_S)) {
-            mask = 0;
-        }
-    }
-
-    // 忙碌时用空掩码推进已受理的轨迹，结束后再受理最新目标。
-    (void)joint_motor_MIT_mode_ctrl(count, mask, targets[0], targets[1], targets[2], targets[3]);
-}
 
 // void app_armored_ctrl_vofa_send_power_model_temp(void)
 // {
@@ -681,13 +989,7 @@ void app_armored_ctrl_1khz_temp(void)
     armored_ahrs_update(0.001f);
 
     if (++s_temp_divider == ARMORED_TEMP_CTRL_PERIOD_MS) {
-        dm_joint_motor *joints[4] = {&joint_FL, &joint_RL, &joint_FR, &joint_RR};
-        const float joint_kp = armored_ctrl_temp.joint_kp;
-        const float joint_kd = armored_ctrl_temp.joint_kd;
-        for (uint8_t i = 0U; i < 4U; ++i) {
-            joints[i]->MIT_kp = isfinite(joint_kp) && joint_kp > 0.0f ? joint_kp : 0.0f;
-            joints[i]->MIT_kd = isfinite(joint_kd) && joint_kd > 0.0f ? joint_kd : 0.0f;
-        }
+        armored_mit_set_gains(armored_ctrl_temp.joint_kp, armored_ctrl_temp.joint_kd);
         static uint8_t s_temp_mit_sequence_active = 0U;
         const uint8_t a_pressed = armored_gamepad_a_pressed_temp();
 
@@ -706,7 +1008,11 @@ void app_armored_ctrl_1khz_temp(void)
         if (s_temp_mit_sequence_active) {
             normal_MIT_state_execute(count);
         } else {
-            armored_mit_ctrl_temp(count, joints);
+            const float targets[4] = {
+                armored_ctrl_temp.joint_pos[0], armored_ctrl_temp.joint_pos[1],
+                armored_ctrl_temp.joint_pos[2], armored_ctrl_temp.joint_pos[3],
+            };
+            armored_mit_hold_step(count, targets, ARMORED_TEMP_MIT_MOVE_DURATION_S);
         }
     } else if (s_temp_divider == ARMORED_TEMP_CTRL_PERIOD_MS + ARMORED_TEMP_WHEEL_OFFSET_MS) {
         // 此时已进入下一个关节周期 2 ms，保留这段计数。
@@ -728,8 +1034,8 @@ void app_armored_ctrl_1khz_temp(void)
             (void)mecanum_stop();
         } else if (ARMORED_TEMP_WHEEL_SOURCE == ARMORED_TEMP_WHEEL_DBUS_KEYBROAD) {
             armored_keymap_read_cmd_tmp(&s_cmd);
-            s_ctrl.target_vx = s_cmd.vx;
-            s_ctrl.target_vy = s_cmd.vy;
+            s_ctrl.target_vx = s_cmd.chassis.vx;
+            s_ctrl.target_vy = s_cmd.chassis.vy;
             armored_speed_ramp_update(0.004f);
             mecanum_ctrl_body(s_ctrl.speed_ramp.vx, s_ctrl.speed_ramp.vy,0.0f,0.0f);
         }else {
