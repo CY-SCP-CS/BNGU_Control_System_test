@@ -18,7 +18,7 @@
 #include "drv_vofa.h"
 #include "drv_mag_port.h"
 #if CURRENT_BOARD == BOARD_GIMBAL && CURRENT_ROBOT == ROBOT_HERO
-#include "Drv/Drv_servo/drv_servo_port.h"
+#include "App/Armored/gimbal/app_Armored_g_ctrl.h"
 #endif
 
 #include "app_chassis_comm.h"
@@ -29,7 +29,6 @@
 #include "App/Armored/chassis/app_Armored_ui.h"
 #include "App/Armored/chassis/app_Armored_ctrl.h"
 #include "App/Armored/chassis/app_Armored_super_cap.h"
-#include "App/Armored/gimbal/app_Armored_extension_ctrl.h"
 #include "App/Armored/gimbal/app_Armored_gimbal.h"
 #include "App/Navigation/navigation_ctrl.h"
 
@@ -70,9 +69,8 @@ static void app_init_gimbal_robot(void)
     app_gimbal_comm_init();
 
 #if CURRENT_ROBOT == ROBOT_HERO
-    app_armored_extension_init();
-    app_armored_gimbal_init(&app_gimbal_imu);
-    drv_servo_port_init();
+    app_armored_g_ctrl_init(&app_gimbal_imu);
+    app_armored_comm_init();
 #elif CURRENT_ROBOT == ROBOT_INFANTRY
     /* 预留：App/infantry/gimbal/app_infantry_gimbal_init(&app_gimbal_imu) */
 #elif CURRENT_ROBOT == ROBOT_SENTRY

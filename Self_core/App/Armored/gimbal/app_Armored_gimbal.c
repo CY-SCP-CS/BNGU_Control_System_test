@@ -16,10 +16,15 @@
 #define PITCH_SOFT_ZONE_COUNT       100.0f
 #define PITCH_MAX_RATE_CPS          3500.0f
 #define PITCH_DECEL_CPS2            10000.0f
+/* GM6020 电流模式下，1～4 号和 5～7 号电机分别从各组的第 0 槽开始。 */
+#if HERO_PITCH_FEEDBACK_ID >= 0x205U && HERO_PITCH_FEEDBACK_ID <= 0x208U
 #define PITCH_CURRENT_CAN_ID        0x1FEU
 #define PITCH_CURRENT_SLOT          (HERO_PITCH_FEEDBACK_ID - 0x205U)
-#if HERO_PITCH_FEEDBACK_ID < 0x205U || HERO_PITCH_FEEDBACK_ID > 0x208U
-#error "Pitch feedback ID outside the GM6020 0x1FE current group"
+#elif HERO_PITCH_FEEDBACK_ID >= 0x209U && HERO_PITCH_FEEDBACK_ID <= 0x20BU
+#define PITCH_CURRENT_CAN_ID        0x2FEU
+#define PITCH_CURRENT_SLOT          (HERO_PITCH_FEEDBACK_ID - 0x209U)
+#else
+#error "Invalid GM6020 Pitch feedback ID"
 #endif
 #ifndef GIMBAL_PITCH_VOFA_ENABLE
 #define GIMBAL_PITCH_VOFA_ENABLE    1
@@ -536,6 +541,11 @@ void app_armored_gimbal_init(drv_imu_t *imu_data)
 {
     app_gimbal_imu = imu_data;
     s_imu_ready = false;
+    /* 重装云台板与底盘板同向固定在车体上，采用相同的安装角和航向定义。 */
+    if (imu_data) {
+        drv_imu_set_mounting(imu_data, 0.0f, 0.0f, 0.0f);
+        drv_imu_set_euler_mode(imu_data, DRV_IMU_EULER_ZYX);
+    }
     s_gimbal_last_imu_tick = HAL_GetTick();
     s_gimbal_ticks = 0U;
     armored_gimbal_axis_pid_init();

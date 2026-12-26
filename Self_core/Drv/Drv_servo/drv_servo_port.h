@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-/** TIM1 初始化完成后调用，启动两路 PWM，初始脉宽均为 500 μs。 */
+/** TIM1 初始化完成后调用，按各通道预设初始脉宽启动 PWM。 */
 void drv_servo_port_init(void);
 
 /**

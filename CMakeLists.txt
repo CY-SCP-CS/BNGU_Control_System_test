@@ -62,7 +62,9 @@ add_executable(${CMAKE_PROJECT_NAME}
         Self_core/App/Armored/chassis/app_Armored_keymap.h
         Self_core/App/common/input/app_input.c
         Self_core/App/common/input/app_input.h
-        Self_core/App/Armored/chassis/app_Armored_cmd.h)
+        Self_core/App/Armored/chassis/app_Armored_cmd.h
+        Self_core/App/Armored/gimbal/app_Armored_g_ctrl.c
+        Self_core/App/Armored/gimbal/app_Armored_g_ctrl.h)
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
@@ -175,9 +177,9 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core
 )
 
-# 车型预设与 Keil Target 同名，禁止缺省选择板型或车组。
+# 显式选择车组和板型。
 set(BNGU_TARGET "" CACHE STRING "Keil 对应的车型和板型")
-set_property(CACHE BNGU_TARGET PROPERTY STRINGS SENTRY_Chassis SENTRY_Gimbal ARMORED_Chassis NAVIGATION_Chassis)
+set_property(CACHE BNGU_TARGET PROPERTY STRINGS SENTRY_Chassis SENTRY_Gimbal ARMORED_Chassis ARMORED_Gimbal NAVIGATION_Chassis)
 if(BNGU_TARGET STREQUAL "SENTRY_Chassis")
     set(board 0)
     set(robot 2)
@@ -186,6 +188,9 @@ elseif(BNGU_TARGET STREQUAL "SENTRY_Gimbal")
     set(robot 2)
 elseif(BNGU_TARGET STREQUAL "ARMORED_Chassis")
     set(board 0)
+    set(robot 0)
+elseif(BNGU_TARGET STREQUAL "ARMORED_Gimbal")
+    set(board 1)
     set(robot 0)
 elseif(BNGU_TARGET STREQUAL "NAVIGATION_Chassis")
     set(board 0)
