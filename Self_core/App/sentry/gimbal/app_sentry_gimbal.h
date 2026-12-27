@@ -1,13 +1,11 @@
 /**
  * @file    app_sentry_gimbal.h
- * @brief   哨兵云台控制：双 yaw 可选 PID/LQR/LQI、pitch 补偿和发射机构控制
+ * @brief   哨兵云台控制：双 yaw 独立 PID、pitch 重力补偿和发射机构控制
  * @note    CAN2 连接本板电机，CAN1 交换板间指令与状态。
  */
 #ifndef APP_SENTRY_GIMBAL_H
 #define APP_SENTRY_GIMBAL_H
 
-#include "project_cfg.h"
-#include "Config/sentry/sentry_cfg.h" // 其他车组也会编译云台源文件。
 #include "lib_typedef.h"
 #include "lib_pid.h"
 #include "lib_filter.h"
@@ -15,19 +13,6 @@
 #include "app_gimbal_comm.h"
 #include "drv_imu.h"
 #include "app_sentry_common.h"
-#include "app_sentry_yaw_lq.h"
-#if SENTRY_YAW_KF_ENABLED
-#include "app_sentry_yaw_kf.h"
-#endif
-#if SENTRY_YAW_MPC_ENABLED
-#include "app_sentry_yaw_mpc.h"
-#endif
-#if SENTRY_YAW_ID_ENABLE
-#include "identification/app_sentry_yaw_id.h"
-#endif
-#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
-#include "app_sentry_yaw_eso.h"
-#endif
 
 /** 云台控制命令。 */
 typedef struct {
@@ -96,6 +81,19 @@ typedef struct {
     float limit; // 前馈电流指令限幅。
     float current; // 本周期前馈电流指令。
 } app_sentry_gimbal_pitch_ff_t;
+
+/** 摩擦轮前馈在线参数；Keil Watch 可直接修改该结构体成员。 */
+typedef struct {
+    float ff_gain; // 正常速度前馈增益，电流/(rad/s)。
+    float ff_limit; // 正常速度前馈电流限幅。
+    float fire_load_ff; // FIRE_ON 供弹持续负载前馈电流。
+    float impact_drop_threshold; // 5 ms 内掉速检测阈值，rad/s。
+    float impact_gain; // 掉速冲击补偿增益，电流/(rad/s)。
+    float impact_limit; // 掉速冲击补偿电流限幅。
+    float impact_decay; // 每个 200 Hz 控制周期的补偿衰减系数。
+} app_sentry_gimbal_friction_tune_t;
+
+extern volatile app_sentry_gimbal_friction_tune_t g_sentry_friction_tune;
 
 /** 云台协议输入与控制器内部目标。 */
 typedef struct {
@@ -172,19 +170,6 @@ typedef struct {
     app_sentry_gimbal_startup_t startup;
     app_sentry_gimbal_tx_stats_t chassis_tx;
     app_sentry_gimbal_pid_state_t pid;
-    app_sentry_yaw_lq_state_t yaw_lq;
-#if SENTRY_YAW_KF_ENABLED
-    app_sentry_yaw_kf_t yaw_kf;
-#endif
-#if SENTRY_YAW_MPC_ENABLED
-    app_sentry_yaw_mpc_debug_t yaw_mpc;
-#endif
-#if SENTRY_YAW_ID_ENABLE
-    app_sentry_yaw_id_t yaw_id;
-#endif
-#if SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
-    app_sentry_yaw_eso_t yaw_eso;
-#endif
 } app_sentry_gimbal_debug_t;
 
 /**
