@@ -5,9 +5,8 @@
 #include "App/Armored/gimbal/app_Armored_extension_ctrl.h"
 #include "Config/armored/armored_cfg.h"
 #include "Bsp/bsp_can.h"
-#include "Drv/Drv_dbus/drv_dbus.h"
+#include "App/common/input/app_input.h"
 #include "Lib/Lib_math/lib_math.h"
-#include "Drv/Drv_servo/drv_servo_port.h"
 #include <math.h>
 
 app_extension_motor_t motor_left = {.feedback_id = EXTENSION_MOTOR_L_FEEDBACK_ID};
@@ -15,13 +14,14 @@ app_extension_motor_t motor_right = {.feedback_id = EXTENSION_MOTOR_R_FEEDBACK_I
 app_extension_motor_t motor_high_l = {.feedback_id = EXTENSION_MOTOR_HIGH_L_FEEDBACK_ID};
 app_extension_motor_t motor_high_r = {.feedback_id = EXTENSION_MOTOR_HIGH_R_FEEDBACK_ID};
 #define M3508_COUNTS_PER_REV 8192
+#define GANTRY_FEEDBACK_TIMEOUT_MS 20U
 static const float max_speed_rpm = 1000;              // 电机转子转速上限，RPM
 static const float max_acceleration_rpm_per_s = 2200; // 电机转子加减速上限，RPM/s
 
 typedef struct {
     app_extension_motor_t *left;
     app_extension_motor_t *right;
-    bool dbus_initialized;
+    app_remote_source_t source;
     float dbus_target_count;  // 保留每周期积分的小数部分
     float filtered_speed_diff_rad_s;  // 每组电机独立的同步纠偏滤波状态
 } gantry_axis_t;
@@ -179,6 +179,7 @@ static void gantry_frame_set3508_current(gantry_axis_t *axis, float dt)
  */
 static void gantry_frame_feedback(uint32_t std_id, uint8_t *data, uint8_t len)
 {
+    if (!data || len != 8U) return;
     app_extension_motor_t *motor;
     switch (std_id) {
     case EXTENSION_MOTOR_L_FEEDBACK_ID:
@@ -203,12 +204,34 @@ static void gantry_frame_feedback(uint32_t std_id, uint8_t *data, uint8_t len)
         gantry_frame_accumulate_encoder(motor, feedback.angle);
     }
     motor->motor_data = feedback;
+    motor->feedback_ms = HAL_GetTick();
     motor->encoder_initialized = 1U;
+}
+
+static void gantry_motor_stop(app_extension_motor_t *motor)
+{
+    motor->target_count = motor->position_count;
+    motor->tar_omega_speed = 0.0f;
+    motor->send_current = 0;
+    lib_pid_reset(&motor->position_loop);
+    lib_pid_reset(&motor->speed_loop);
+}
+
+static void gantry_axis_stop(gantry_axis_t *axis)
+{
+    axis->source = APP_REMOTE_STOP;
+    axis->filtered_speed_diff_rad_s = 0.0f;
+    gantry_motor_stop(axis->left);
+    gantry_motor_stop(axis->right);
 }
 
 /** 初始化伸缩架和升降架共四台电机的双环 PID，并在 CAN2 上注册各自的反馈 ID 和接收回调。 */
 void app_armored_extension_init(void)
 {
+    motor_left.encoder_initialized = motor_right.encoder_initialized = 0U;
+    motor_high_l.encoder_initialized = motor_high_r.encoder_initialized = 0U;
+    gantry_axis_stop(&s_flat_axis);
+    gantry_axis_stop(&s_high_axis);
     gantry_frame_pid_flat_init(&motor_left);
     gantry_frame_pid_flat_init(&motor_right);
     gantry_frame_pid_lift_init(&motor_high_l);
@@ -225,12 +248,18 @@ void app_armored_extension_init(void)
  * 当前轨迹完成后，才从上一段终点向新的 target_count 规划下一段。
  */
 static void gantry_frame_reference_cal(int32_t target_count, float move_max_speed_rpm,
-                                          float dt, int32_t *reference_count)
+                                       float dt, int32_t *reference_count)
 {
     static int32_t start_count;
     static int32_t goal_count;
     static double elapsed;
     static double duration;
+
+    // 离开自动模式后丢弃旧轨迹，重新从左右侧的实测平均位置起步。
+    if (s_flat_axis.source != APP_REMOTE_AUTO) {
+        goal_count = (motor_right.position_count - motor_left.position_count) / 2;
+        elapsed = duration = 0.0;
+    }
 
     // 上一段轨迹走完后，才受理新目标。
     if (elapsed >= duration && target_count != goal_count) {
@@ -259,28 +288,22 @@ static void gantry_frame_reference_cal(int32_t target_count, float move_max_spee
 }
 
 /**
- * 将 DBUS 摇杆值去死区后按转速上限（RPM）换算为速度，再按 dt（秒）积分为位置目标。
+ * 将已归一化的逻辑轴按转速上限（RPM）换算为速度，再按 dt（秒）积分为位置目标。
  * 首次初始化时取左右两侧同向位置的平均值，左侧计数减小、右侧计数增大表示伸出或上升。
  * 任一侧到达限位后停止向该方向累加，输出 target_count 限制在 0 到 max_value 个计数内。
  */
-static void gantry_frame_dbus_ctrl(gantry_axis_t *axis, uint16_t channel_value,
-                                           float move_max_speed_rpm, float dt,
-                                           int32_t *target_count, int32_t max_value)
+static void gantry_frame_dbus_ctrl(gantry_axis_t *axis, float stick,
+                                   float move_max_speed_rpm, float dt,
+                                   int32_t *target_count, int32_t max_value)
 {
-    const float dead_zone = 5.0f;
     const float min_count = 0.0f;
     const float max_count = max_value > 0 ? (float)max_value : 0.0f;
 
     const float left_count = -(float)axis->left->position_count;
     const float right_count = (float)axis->right->position_count;
-    if (!axis->dbus_initialized) {
+    if (axis->source != APP_REMOTE_DBUS) {
         axis->dbus_target_count = 0.5f * (left_count + right_count);
-        axis->dbus_initialized = true;
     }
-    const float centered = (float)channel_value - DRV_DBUS_CHANNEL_CENTER;
-    const float magnitude = lib_clamp((fabsf(centered) - dead_zone) /
-                                      (DRV_DBUS_CHANNEL_RANGE - dead_zone), 0.0f, 1.0f);
-    const float stick = copysignf(magnitude, centered);
     const bool can_extend = left_count < max_count && right_count < max_count;
     const bool can_retract = left_count > min_count && right_count > min_count;
     if ((stick > 0.0f && can_extend) || (stick < 0.0f && can_retract)) {
@@ -292,59 +315,45 @@ static void gantry_frame_dbus_ctrl(gantry_axis_t *axis, uint16_t channel_value,
     *target_count = (int32_t)lroundf(axis->dbus_target_count);
 }
 
-/**
- * 更新伸缩架左右电机的目标和电流。S1 上档用 ch[2] 控制伸缩，其余档位跟踪位置轨迹。
- * 任一编码器尚未初始化或 DBUS 数据无效时，清零两侧的位置目标和电流指令。
- */
-static void gantry_frame_current_flat(int32_t position_target_count, float dt, float max_speed)
+/** 每组独立检查两侧反馈和手动轴。仅明确选择自动模式时才使用位置目标。 */
+static void gantry_frame_current(gantry_axis_t *axis, app_remote_axis_t input,
+                                 int32_t target_count, int32_t max_count, float dt)
 {
-    const drv_dbus_data_t *dbus = drv_dbus_port_get_data();
-    if (!motor_left.encoder_initialized || !motor_right.encoder_initialized || dbus == NULL) {
-        s_flat_axis.dbus_initialized = false;
-        motor_left.target_count = 0;
-        motor_right.target_count = 0;
-        motor_left.send_current = 0;
-        motor_right.send_current = 0;
+    const app_remote_t *remote = app_remote_get();
+    const bool manual = remote->source == APP_REMOTE_DBUS && app_remote_axis_valid(remote, input);
+    const uint32_t now = HAL_GetTick();
+    if ((!manual && remote->source != APP_REMOTE_AUTO) ||
+        !axis->left->encoder_initialized || !axis->right->encoder_initialized ||
+        now - axis->left->feedback_ms >= GANTRY_FEEDBACK_TIMEOUT_MS ||
+        now - axis->right->feedback_ms >= GANTRY_FEEDBACK_TIMEOUT_MS) {
+        gantry_axis_stop(axis);
         return;
     }
-    int32_t ref_count;
-    if (dbus->rc.s1 == DRV_DBUS_SWITCH_UP) {
-        gantry_frame_dbus_ctrl(&s_flat_axis, dbus->rc.ch[0], max_speed, dt,
-                                        &ref_count, flat_max_count);
+    /* 来源切换时清掉旧目标的误差和同步滤波，避免新目标起步时出现电流突变。 */
+    if (axis->source != remote->source) gantry_axis_stop(axis);
+    int32_t ref_count = target_count;
+    if (manual) {
+        gantry_frame_dbus_ctrl(axis, remote->axis[input], max_speed_rpm, dt, &ref_count, max_count);
     } else {
-        s_flat_axis.dbus_initialized = false;
-        gantry_frame_reference_cal(position_target_count, max_speed, dt, &ref_count);
+        if (ref_count < 0) ref_count = 0;
+        if (ref_count > max_count) ref_count = max_count;
+        if (input == APP_REMOTE_EXTENSION) {
+            gantry_frame_reference_cal(ref_count, max_speed_rpm, dt, &ref_count);
+        }
     }
-    motor_left.target_count = -ref_count;
-    motor_right.target_count = ref_count;
-    gantry_frame_set3508_current(&s_flat_axis, dt);
+    axis->source = remote->source;
+    axis->left->target_count = -ref_count;
+    axis->right->target_count = ref_count;
+    gantry_frame_set3508_current(axis, dt);
 }
 
-/**
- * 更新升降架左右电机的目标和电流。S1 上档用 ch[3] 控制升降，其余档位直接使用限幅后的位置目标。
- * 上升时左侧目标取负、右侧取正。此处直接读取 S1，要求 DBUS 数据指针有效。
- */
-static void gantry_frame_current_lift(int32_t position_target_count, float dt, float max_speed)
+/** 预置升降架自动目标，进入自动模式时由 gantry_frame_current 统一限幅。 */
+void app_armored_lift_set_target_count(int32_t target_count)
 {
-    const drv_dbus_data_t *dbus = drv_dbus_port_get_data();
-    int32_t ref_count = 0;
-
-    if (dbus->rc.s1 == DRV_DBUS_SWITCH_UP) {
-        gantry_frame_dbus_ctrl(&s_high_axis, dbus->rc.ch[1], max_speed, dt,
-                                        &ref_count, high_max_count);
-    } else {
-        ref_count = position_target_count > 0 ? position_target_count : 0;
-        if (ref_count > high_max_count) ref_count = high_max_count;
-    }
-    motor_high_l.target_count = -ref_count;
-    motor_high_r.target_count = ref_count;
-    gantry_frame_set3508_current(&s_high_axis, dt);
+    s_high_target_count = target_count;
 }
 
-/**
- * 将目标计数限制在 0 到 flat_max_count 之间并写入 a_count，供伸缩架在非遥控模式下规划轨迹。
- * 注意：函数名含 lift，但当前实现未更新升降架的 s_high_target_count。
- */
+/** 旧接口名含 lift，但实际设置伸缩架的 a_count，保留原行为。 */
 void app_armored_lift_set_target(int32_t target_count)
 {
     extern int32_t a_count;
@@ -354,7 +363,7 @@ void app_armored_lift_set_target(int32_t target_count)
 }
 
 /**
- * 1 kHz 调度入口。每 4 ms 分时计算并发送两组电机的电流，在伸缩架发送后按 S2 更新舵机 PWM。
+ * 1 kHz 调度入口。每 4 ms 分时计算并发送两组电机的电流。
  * target_count 是伸缩架的位置目标（编码器计数），升降架单独读取 s_high_target_count。
  */
 void app_armored_extension_1khz(int32_t target_count)
@@ -363,12 +372,11 @@ void app_armored_extension_1khz(int32_t target_count)
     static uint8_t ticks;
     ++ticks;
     if (ticks == 1U) {
-        gantry_frame_current_lift(s_high_target_count, 0.004f, max_speed_rpm);
+        gantry_frame_current(&s_high_axis, APP_REMOTE_LIFT, s_high_target_count, high_max_count, 0.004f);
         gantry_frame_send_lift_current();
     } else if (ticks == 3U) {
-        gantry_frame_current_flat(target_count, 0.004f, max_speed_rpm);
+        gantry_frame_current(&s_flat_axis, APP_REMOTE_EXTENSION, target_count, flat_max_count, 0.004f);
         gantry_frame_send_flat_current();
-        drv_servo_port_start();
     } else if (ticks >= 4U) {
         ticks = 0U;
     }

@@ -13,10 +13,10 @@ uint32_t bsp_tim_get_tick_ms(void) { return test_comm_ms; }
 uint32_t bsp_tim_get_tick_us(void) { return 0U; }
 static unsigned assertions;
 static app_chassis_comm_rx_t test_rx;
-static drv_dbus_data_t test_dbus;
-static int dbus_present;
+static app_remote_t test_remote = {.source = APP_REMOTE_CAN};
 #define NEAR(a,e,t) do { float aa=(a),ee=(e); ++assertions; if(!isfinite(aa)||fabsf(aa-ee)>(t)){fprintf(stderr,"line %d: %s=%g expected %g\n",__LINE__,#a,(double)aa,(double)ee);exit(1);} }while(0)
-const drv_dbus_data_t *drv_dbus_port_get_data(void){return dbus_present?&test_dbus:NULL;}
+const app_remote_t *app_remote_get(void){return &test_remote;}
+uint8_t app_sentry_gimbal_is_ready(void){return 1U;}
 uint8_t app_chassis_comm_read_rx(app_chassis_comm_rx_t *rx){*rx=test_rx;rx->speed_is_valid=1;return 1;}
 uint8_t app_chassis_comm_power_tx(int16_t p){(void)p;return 0;}
 uint8_t app_chassis_comm_omega_tx(float w){(void)w;return 0;}
@@ -58,13 +58,13 @@ static void test_spin(void){
  }}
 }
 static void test_can(void){
- dbus_present=0;app_gimbal_comm_init();test_yaw=0;app_gimbal_radar_cmd_t cmd={0};cmd.vx=1000;
+ test_remote.source=APP_REMOTE_CAN;app_gimbal_comm_init();test_yaw=0;app_gimbal_radar_cmd_t cmd={0};cmd.vx=1000;
  on_radar_cmd(APP_GIMBAL_CAN_ID_RADAR_SPEED,(uint8_t*)&cmd,8);
  for(int n=0;n<200;++n) { app_gimbal_comm_process(); }
  NEAR(s_can_chassis_ramp.x,1000,.03f);
  test_yaw=LIB_PI*.5f;app_gimbal_comm_process();int16_t x,y;memcpy(&x,test_last_can_frame,2);memcpy(&y,test_last_can_frame+2,2);
  float ex,ey;app_sentry_gimbal_velocity_to_chassis(1000,0,&ex,&ey);NEAR(x,ex,1);NEAR(y,ey,1);
- dbus_present=1;test_dbus.rc.s2=DRV_DBUS_SWITCH_UP;app_gimbal_comm_process();NEAR(s_can_chassis_ramp.x,0,0);NEAR(s_has_radar_command,0,0);dbus_present=0;
+ test_remote.source=APP_REMOTE_DBUS;app_gimbal_comm_process();NEAR(s_can_chassis_ramp.x,0,0);NEAR(s_has_radar_command,0,0);test_remote.source=APP_REMOTE_CAN;
 }
 static void test_stop(void){
  memset(&s_motor_state,0,sizeof(s_motor_state));memset(&s_motion_state,0,sizeof(s_motion_state));memset(&test_rx,0,sizeof(test_rx));pid_init_all();
@@ -105,7 +105,7 @@ static void test_spin_bypass(void){
  NEAR(r.x,1000-SENTRY_CHASSIS_LINEAR_DECEL_MM_S2*.001f,.001f);
 #endif
  /* CAN 上位机路径也须用相同的模式选择。 */
- dbus_present=0;app_gimbal_comm_init();test_yaw=0;
+ test_remote.source=APP_REMOTE_CAN;app_gimbal_comm_init();test_yaw=0;
  app_gimbal_radar_cmd_t cmd={0};cmd.vx=2000;cmd.vz=-3000;
  on_radar_cmd(APP_GIMBAL_CAN_ID_RADAR_SPEED,(uint8_t*)&cmd,8);app_gimbal_comm_process();
  NEAR(s_can_chassis_ramp.x,2000,0);
@@ -135,7 +135,7 @@ static void test_chassis_only_control(void){
  NEAR(s_motion_state.planar_ramp.x,0,0);NEAR(s_motion_state.planar_ramp.spin_bypass,0,0);
 }
 static void test_forward_timeout(void) {
- dbus_present=0;test_comm_ms=0;app_gimbal_comm_init();
+ test_remote.source=APP_REMOTE_CAN;test_comm_ms=0;app_gimbal_comm_init();
  app_gimbal_radar_cmd_t cmd={0};cmd.vx=1000;
  on_radar_cmd(APP_GIMBAL_CAN_ID_RADAR_SPEED,(uint8_t*)&cmd,8);
  app_gimbal_comm_process();NEAR(s_has_radar_command,1,0);

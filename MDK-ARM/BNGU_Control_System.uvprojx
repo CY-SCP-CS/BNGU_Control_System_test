@@ -640,6 +640,11 @@
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\common\input\app_input.h</FilePath>
             </File>
+            <File>
+              <FileName>remote_cfg.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Config\remote_cfg.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -772,6 +777,11 @@
               <FileName>drv_dbus.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Self_core\Drv\Drv_dbus\drv_dbus.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_dbus.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Drv\Drv_dbus\drv_dbus.h</FilePath>
             </File>
             <File>
               <FileName>drv_dbus_port.c</FileName>
@@ -1783,6 +1793,11 @@
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\common\input\app_input.h</FilePath>
             </File>
+            <File>
+              <FileName>remote_cfg.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Config\remote_cfg.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -1807,6 +1822,24 @@
               <FileName>app_sentry_chassis.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Self_core\App\sentry\chassis\app_sentry_chassis.c</FilePath>
+              <FileOption>
+                <CommonProperty>
+                  <UseCPPCompiler>2</UseCPPCompiler>
+                  <RVCTCodeConst>0</RVCTCodeConst>
+                  <RVCTZI>0</RVCTZI>
+                  <RVCTOtherData>0</RVCTOtherData>
+                  <ModuleSelection>0</ModuleSelection>
+                  <IncludeInBuild>0</IncludeInBuild>
+                  <AlwaysBuild>2</AlwaysBuild>
+                  <GenerateAssemblyFile>2</GenerateAssemblyFile>
+                  <AssembleAssemblyFile>2</AssembleAssemblyFile>
+                  <PublicsOnly>2</PublicsOnly>
+                  <StopOnExitCode>11</StopOnExitCode>
+                  <CustomArgument></CustomArgument>
+                  <IncludeLibraryModules></IncludeLibraryModules>
+                </CommonProperty>
+                <FileArmAds/>
+              </FileOption>
             </File>
           </Files>
         </Group>
@@ -1915,6 +1948,11 @@
               <FileName>drv_dbus.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Self_core\Drv\Drv_dbus\drv_dbus.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_dbus.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Drv\Drv_dbus\drv_dbus.h</FilePath>
             </File>
             <File>
               <FileName>drv_dbus_port.c</FileName>
@@ -2995,6 +3033,11 @@
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\common\input\app_input.h</FilePath>
             </File>
+            <File>
+              <FileName>remote_cfg.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Config\remote_cfg.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -3127,6 +3170,11 @@
               <FileName>drv_dbus.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Self_core\Drv\Drv_dbus\drv_dbus.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_dbus.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Drv\Drv_dbus\drv_dbus.h</FilePath>
             </File>
             <File>
               <FileName>drv_dbus_port.c</FileName>
@@ -4138,6 +4186,11 @@
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\common\input\app_input.h</FilePath>
             </File>
+            <File>
+              <FileName>remote_cfg.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Config\remote_cfg.h</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -4270,6 +4323,11 @@
               <FileName>drv_dbus.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Self_core\Drv\Drv_dbus\drv_dbus.c</FilePath>
+            </File>
+            <File>
+              <FileName>drv_dbus.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\Drv\Drv_dbus\drv_dbus.h</FilePath>
             </File>
             <File>
               <FileName>drv_dbus_port.c</FileName>

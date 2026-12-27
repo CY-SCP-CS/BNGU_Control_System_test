@@ -240,10 +240,7 @@ void app_sentry_gimbal_ctrl_1khz(void)
 #if SENTRY_UART1_TX_TEST_ENABLE
     yaw_experiment_uart_test_1khz();
 #endif
-    app_gimbal_dbus_input_t input = {
-        /* 未连接 DBUS 时默认使用 CAN，姿态命令空闲时允许自动巡扫。 */
-        .source = APP_GIMBAL_INPUT_CAN,
-    };
+    app_gimbal_dbus_input_t input;
     uint8_t feedback_is_ready = 1U;
     uint32_t now;
     uint32_t irq_state = __get_PRIMASK();
@@ -526,8 +523,9 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
     (void)app_gimbal_comm_read_rx(&can_rx, &updated_mask);
 
     if (s_chassis_state.input_source != input->source) {
+        app_gimbal_comm_reset_radar();
         s_remote_chassis_ramp = (app_sentry_velocity_ramp_t){0};
-        /* 切换后等待新 CAN 帧；遥控模式则立即按当前 S1 挡位控制发射。 */
+        /* 切换后等待新 CAN 帧；遥控模式采用当前映射的发射指令。 */
         updated_mask = 0U;
         s_command_state.data.fire = APP_SENTRY_FIRE_OFF;
         s_command_state.can.fire_override = 0U;
@@ -598,6 +596,9 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
 
     float vx_gimbal_tar_speed = input->chassis_vx_norm * SENTRY_CHASSIS_VX_TAR_SPEED_MAX;
     float vy_gimbal_tar_speed = input->chassis_vy_norm * SENTRY_CHASSIS_VY_TAR_SPEED_MAX;
+    /* 坏轴或切走的复用轴不应继续沿用上个周期的速度。有效回中仍走正常减速。 */
+    if (!input->chassis_vx_valid) s_remote_chassis_ramp.x = 0.0f;
+    if (!input->chassis_vy_valid) s_remote_chassis_ramp.y = 0.0f;
     app_sentry_velocity_ramp_update_for_motion(&s_remote_chassis_ramp,
         vx_gimbal_tar_speed, vy_gimbal_tar_speed,
         input->chassis_omega_norm * SENTRY_CHASSIS_VW_TAR_SPEED_MAX, 0.001f);

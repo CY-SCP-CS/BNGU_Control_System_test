@@ -4,6 +4,7 @@
  * @note    TIM14 调度周期控制，CAN1 转发在 200 Hz 执行。主循环处理裁判解析和磁力计轮询。
  */
 #include "app_control.h"
+#include "App/common/input/app_input.h"
 #include "drv_referee.h"
 #include "drv_buzzer.h"
 #include "Drv/Drv_game_controller/drv_game_controller.h"
@@ -132,6 +133,9 @@ void app_control_process(void)
 
 void app_control_1khz(void)
 {
+#if CURRENT_BOARD == BOARD_GIMBAL || CURRENT_ROBOT == ROBOT_HERO || CURRENT_ROBOT == ROBOT_NAVIGATION
+    app_remote_update();
+#endif
 #if CURRENT_BOARD == BOARD_CHASSIS
     app_control_chassis_robot_1khz();
 #elif CURRENT_BOARD == BOARD_GIMBAL

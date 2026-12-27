@@ -67,6 +67,20 @@
             }
         },
         {
+            "name": "ARMORED_Gimbal_Debug",
+            "inherits": "Debug",
+            "cacheVariables": {
+                "BNGU_TARGET": "ARMORED_Gimbal"
+            }
+        },
+        {
+            "name": "ARMORED_Gimbal_Release",
+            "inherits": "Release",
+            "cacheVariables": {
+                "BNGU_TARGET": "ARMORED_Gimbal"
+            }
+        },
+        {
             "name": "NAVIGATION_Chassis_Debug",
             "inherits": "Debug",
             "cacheVariables": {
@@ -105,6 +119,14 @@
         {
             "name": "ARMORED_Chassis_Release",
             "configurePreset": "ARMORED_Chassis_Release"
+        },
+        {
+            "name": "ARMORED_Gimbal_Debug",
+            "configurePreset": "ARMORED_Gimbal_Debug"
+        },
+        {
+            "name": "ARMORED_Gimbal_Release",
+            "configurePreset": "ARMORED_Gimbal_Release"
         },
         {
             "name": "NAVIGATION_Chassis_Debug",

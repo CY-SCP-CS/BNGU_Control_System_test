@@ -3,7 +3,7 @@
 #include "drv_imu.h"
 #include "Bsp/bsp_can.h"
 #include "Bsp/bsp_uart.h"
-#include "Drv/Drv_dbus/drv_dbus.h"
+#include "App/common/input/app_input.h"
 #include "Drv/Drv_motor/drv_motor.h"
 #include "Lib/Lib_math/lib_math.h"
 #include "Lib/Lib_pid/lib_pid.h"
@@ -24,7 +24,7 @@
 #define YAW_MIN_COUNT               25400
 #define YAW_ZERO_COUNT              33540
 #define YAW_MAX_COUNT               40000
-#define YAW_HOME_FEEDBACK_TIMEOUT_MS 20U
+#define GIMBAL_FEEDBACK_TIMEOUT_MS  20U
 #define YAW_HOME_TIMEOUT_MS         15000U
 #define YAW_HOME_TOLERANCE_DEG      1.0f
  #define YAW_HOME_SETTLED_FRAMES     2U
@@ -33,6 +33,7 @@
 typedef struct {
     lib_pid_t position_loop;
     lib_pid_t speed_loop;
+    app_remote_source_t source;
 } armored_gimbal_axis_pid_t;
 
 typedef struct {
@@ -67,7 +68,17 @@ static const float yaw_cdeg_per_count = 36000.0f / 65536.0f;
 
 static volatile float pc_yaw_rad, pc_pitch_rad, pc_dpitch;
 static volatile bool target_received;
-static volatile bool feedback_ready;
+static volatile bool pc_enabled;
+static volatile bool yaw_received, pitch_received;
+static volatile uint32_t yaw_feedback_ms, pitch_feedback_ms;
+
+static bool gimbal_feedback_ready(void)
+{
+    const uint32_t now = HAL_GetTick();
+    return yaw_received && pitch_received &&
+           now - yaw_feedback_ms < GIMBAL_FEEDBACK_TIMEOUT_MS &&
+           now - pitch_feedback_ms < GIMBAL_FEEDBACK_TIMEOUT_MS;
+}
 
 static float yaw_angle_rad(uint16_t count)
 {
@@ -88,6 +99,9 @@ static float read_delta_rad(const uint8_t *bytes)
 /* CAN1 RX 0x165。每帧只在接收时加一次增量，基准和正方向与 0x163 相同。 */
 static void gimbal_pc_delta_rx(uint32_t id, uint8_t *data, uint8_t len)
 {
+    if (id != HERO_ANGLE_DELTA_CAN_ID || !data || len < 4U || !pc_enabled || !gimbal_feedback_ready()) {
+        return;
+    }
     const float dyaw = read_delta_rad(data);
     const float dpitch = read_delta_rad(data + 2);
     pc_yaw_rad = lib_clamp(yaw_angle_rad(s_yaw_feedback.angle) + dyaw,
@@ -100,6 +114,7 @@ static void gimbal_pc_delta_rx(uint32_t id, uint8_t *data, uint8_t len)
 
 static void armored_gimbal_feedback(uint32_t std_id, uint8_t *data, uint8_t len)
 {
+    if (!data) return;
     switch (std_id) {
     case HERO_YAW_FEEDBACK_ID:
         s_yaw_feedback_debug.frames_received++;
@@ -108,14 +123,15 @@ static void armored_gimbal_feedback(uint32_t std_id, uint8_t *data, uint8_t len)
         if (len == 8U && data[0] == 0x9CU) {
             drv_motor_solve_lk(data, &s_yaw_feedback);
             s_yaw_feedback_debug.feedback_decoded++;
+            yaw_feedback_ms = HAL_GetTick();
+            yaw_received = true;
         }
         break;
     case HERO_PITCH_FEEDBACK_ID:
-        drv_motor_solve_dji(data, &s_pitch_feedback);
-        if (!feedback_ready && s_yaw_feedback_debug.feedback_decoded) {
-            pitch_target_rad = pitch_angle_rad(s_pitch_feedback.angle);
-            yaw_target_rad = yaw_angle_rad(s_yaw_feedback.angle);
-            feedback_ready = true;
+        if (len == 8U) {
+            drv_motor_solve_dji(data, &s_pitch_feedback);
+            pitch_feedback_ms = HAL_GetTick();
+            pitch_received = true;
         }
         break;
     default:
@@ -202,9 +218,15 @@ static void app_gimbal_pitch_ctrl(float target_angle_rad)
     app_gimbal_pitch_send((int16_t)current);
 }
 
-static void app_gimbal_yaw_ctrl(float target_angle_rad)
+static void app_gimbal_yaw_send(int16_t current)
 {
     uint8_t frame[8];
+    drv_motor_set_lk(frame, current);
+    bsp_can_tx(&hcan2, HERO_YAW_QUERY_CAN_ID, frame);
+}
+
+static void app_gimbal_yaw_ctrl(float target_angle_rad)
+{
     /* 保留原 Yaw 位置环使用的绝对编码器角度和 0.01° 单位。 */
     target_Y = (YAW_ZERO_COUNT + lib_enc_conv(target_angle_rad, LIB_RAD_TO_ENC16)) * yaw_cdeg_per_count;
     const float actual_cdeg = (float)s_yaw_feedback.angle * yaw_cdeg_per_count;
@@ -214,8 +236,7 @@ static void app_gimbal_yaw_ctrl(float target_angle_rad)
     const float output = lib_pid_calc(&s_yaw_pid.speed_loop,
         target_speed, (float)s_yaw_feedback.speed, GIMBAL_CTRL_DT);
 
-    drv_motor_set_lk(frame, (int16_t)output);
-    bsp_can_tx(&hcan2, HERO_YAW_QUERY_CAN_ID, frame);
+    app_gimbal_yaw_send((int16_t)output);
 }
 
 void app_armored_gimbal_yaw_home(void)
@@ -262,7 +283,7 @@ void app_armored_gimbal_yaw_home(void)
         last_feedback = HAL_GetTick();
         if (s_yaw_feedback_debug.home_first_feedback_ms == 0U)
             s_yaw_feedback_debug.home_first_feedback_ms = last_feedback - start;
-        feedback_timeout_ms = YAW_HOME_FEEDBACK_TIMEOUT_MS;
+        feedback_timeout_ms = GIMBAL_FEEDBACK_TIMEOUT_MS;
         const float actual_cdeg = (float)feedback.angle * cdeg_per_count;
         if (fabsf(target_cdeg - actual_cdeg) <= YAW_HOME_TOLERANCE_DEG * 100.0f &&feedback.speed == 0) {
             if (++settled_frames >= YAW_HOME_SETTLED_FRAMES) {
@@ -322,7 +343,9 @@ void app_armored_gimbal_init(drv_imu_t *imu_data)
     app_gimbal_imu = imu_data;
     s_gimbal_last_imu_tick = HAL_GetTick();
     armored_gimbal_axis_pid_init();
-    feedback_ready = false;
+    yaw_received = pitch_received = false;
+    s_yaw_pid.source = s_pitch_pid.source = APP_REMOTE_STOP;
+    pc_enabled = false;
     target_received = false;
     s_pitch_current_output = 0.0f;
     memset(s_pitch_vofa_data, 0, sizeof(s_pitch_vofa_data));
@@ -342,14 +365,23 @@ static void armored_gimbal_yaw_poll_feedback(void)
     }
 }
 
-/* S1 上档，左摇杆左右控制 Yaw、上下控制 Pitch，回中保持目标角。 */
-static void gimbal_dbus_target(const drv_dbus_data_t *dbus)
+/* 来源切换、失效及恢复时从实测角度起步。同一来源内有效回中继续保持原目标。 */
+static bool gimbal_axis_select(armored_gimbal_axis_pid_t *axis, app_remote_source_t source,
+                               float measured_rad, float *target_rad)
 {
-    target_received = false;
-    const float x = (float)dbus->rc.ch[2] - DRV_DBUS_CHANNEL_CENTER;
-    const float y = (float)dbus->rc.ch[3] - DRV_DBUS_CHANNEL_CENTER;
-    const float yaw = fabsf(x) <= 5.0f ? 0.0f : x / DRV_DBUS_CHANNEL_RANGE;
-    const float pitch = fabsf(y) <= 3.0f ? 0.0f : y / DRV_DBUS_CHANNEL_RANGE;
+    if (axis->source != source) {
+        axis->source = source;
+        *target_rad = measured_rad;
+        lib_pid_reset(&axis->position_loop);
+        lib_pid_reset(&axis->speed_loop);
+    }
+    return source != APP_REMOTE_STOP;
+}
+
+static void gimbal_dbus_target(const app_remote_t *remote)
+{
+    const float yaw = remote->axis[APP_REMOTE_YAW];
+    const float pitch = remote->axis[APP_REMOTE_PITCH];
     yaw_target_rad = lib_clamp(yaw_target_rad - yaw * (175.0f * LIB_PI / 180.0f) * GIMBAL_CTRL_DT,
                                yaw_angle_rad(YAW_MIN_COUNT), yaw_angle_rad(YAW_MAX_COUNT));
 
@@ -386,16 +418,38 @@ void app_armored_gimbal_ctrl_1khz(void)
         return;
     }
     ticks = 0U;
-    app_gimbal_angle_feedback_send();
-    const drv_dbus_data_t *dbus = drv_dbus_port_get_data();
-    if (!feedback_ready || dbus == NULL) return;
-    if (dbus->rc.s1 == DRV_DBUS_SWITCH_UP) {
-        gimbal_dbus_target(dbus);
-    } else {
+    const app_remote_t *remote = app_remote_get();
+    const bool ready = gimbal_feedback_ready();
+    if (ready) app_gimbal_angle_feedback_send();
+    const bool manual = ready && remote->source == APP_REMOTE_DBUS;
+    pc_enabled = ready && remote->source == APP_REMOTE_AUTO;
+    const bool yaw_manual = manual && app_remote_axis_valid(remote, APP_REMOTE_YAW);
+    const bool pitch_manual = manual && app_remote_axis_valid(remote, APP_REMOTE_PITCH);
+    const bool yaw_enabled = gimbal_axis_select(&s_yaw_pid,
+        (pc_enabled || yaw_manual) ? remote->source : APP_REMOTE_STOP,
+        yaw_angle_rad(s_yaw_feedback.angle), &yaw_target_rad);
+    const bool pitch_enabled = gimbal_axis_select(&s_pitch_pid,
+        (pc_enabled || pitch_manual) ? remote->source : APP_REMOTE_STOP,
+        pitch_angle_rad(s_pitch_feedback.angle), &pitch_target_rad);
+    if (pc_enabled) {
         gimbal_pc_target();
+    } else {
+        target_received = false;
+        if (manual) gimbal_dbus_target(remote);
     }
-    app_gimbal_yaw_ctrl(yaw_target_rad);
-    app_gimbal_pitch_ctrl(pitch_target_rad);
+    if (yaw_enabled) {
+        app_gimbal_yaw_ctrl(yaw_target_rad);
+    } else {
+        app_gimbal_yaw_send(0);
+    }
+    if (pitch_enabled) {
+        app_gimbal_pitch_ctrl(pitch_target_rad);
+    } else {
+        s_pitch_current_output = 0.0f;
+        s_pitch_vofa_data[13] = 0.0f;
+        app_gimbal_pitch_send(0);
+    }
+    if (!yaw_enabled && !pitch_enabled) return;
     //vofa
     static uint8_t pitch_vofa_divider;
     if (++pitch_vofa_divider >= 2U) {

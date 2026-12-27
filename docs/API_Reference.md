@@ -52,7 +52,7 @@ uint8_t app_chassis_comm_omega_tx(float omega_z);
 
 | ID | 方向 | 数据 |
 | --- | --- | --- |
-| `0x120` | 云台接收并转发 | 4 个 `int16_t`：底盘 x/y 速度、z 角速度量化值、保留值。仅 CAN 控制挡位下转发到 `0x111`。 |
+| `0x120` | 云台接收并转发 | 4 个 `int16_t` 表示云台坐标系 x/y 速度、z 角速度量化值和保留值。云台就绪且选择 CAN 时才转换并发送 `0x111`。 |
 | `0x121`、`0x125` | 云台接收 | 两个 `float`：yaw/pitch 角度增量，单位 rad；后者为带射击指令。 |
 | `0x123`、`0x127` | 云台接收 | 两个 `float`：yaw/pitch 绝对角度，单位 rad；`0x123` 不改变发射状态，`0x127` 可触发发射，受 `0x129` 显式模式优先级约束。 |
 | `0x129` | 云台接收 | 4 字节控制命令；前两字节为 `shoot_switch`、`retreat`，在本次 CAN 模式内接管发射。 |
@@ -68,6 +68,7 @@ void app_gimbal_comm_init(void);
 uint8_t app_gimbal_comm_read_rx(app_gimbal_comm_rx_t *rx,
                                 uint8_t *updated_mask);
 uint8_t app_gimbal_comm_dbus_rx(app_gimbal_dbus_input_t *input);
+void app_gimbal_comm_reset_radar(void);
 void app_gimbal_comm_process(void);
 void app_gimbal_comm_gyro_tx(float yaw_tar_speed, float pitch_tar_speed);
 void app_gimbal_comm_angle_tx(float yaw_angle, float pitch_angle);
@@ -79,9 +80,9 @@ void app_gimbal_comm_quat_tx(int16_t q0, int16_t q1,
                              int16_t q2, int16_t q3);
 ```
 
-`app_gimbal_comm_read_rx()` 原子复制最近一次收到的命令，并返回自上次读取后各命令的更新位；读取后更新位清零。掩码为 `APP_GIMBAL_COMM_UPDATE_*`。`app_gimbal_comm_dbus_rx()` 将摇杆量归一化到 `[-1, 1]`，并将 S2 挡位转换成 DBUS、CAN 或急停控制源；无有效遥控数据时返回 `0`。
+`app_gimbal_comm_read_rx()` 原子复制最近一次收到的命令，返回自上次读取后的 `APP_GIMBAL_COMM_UPDATE_*` 更新位并清除这些位。`app_gimbal_comm_dbus_rx()` 从本周期的逻辑输入生成哨兵指令。返回值表示遥控在线状态，非空输出始终会写入。离线时仅显式允许的首帧前等待状态可选择 CAN，失联或坏帧时为急停。
 
-`0x123/0x127` 只保留最后收到的有效绝对角度帧对应的更新位。在 CAN 模式下，两者都会更新目标；`0x123` 不改变发射状态，`0x127` 请求摩擦轮、拨弹轮正转。`0x129` 优先于同周期角度帧，并持续控制发射模式，直到再次收到 `0x129` 或退出 CAN；角度帧不会将显式停止重新改为发射。切换控制源时停止沿用旧发射状态、清除接管标志和旧更新，目标对齐到当前姿态；重新进入 CAN 后等待新命令。遥控模式继续使用当前 S1 挡位，急停或未就绪时不发射。
+`0x123/0x127` 只保留最后收到的有效绝对角度帧对应的更新位。在 CAN 模式下，两者都会更新目标；`0x123` 不改变发射状态，`0x127` 请求摩擦轮、拨弹轮正转。`0x129` 优先于同周期角度帧，并持续控制发射模式，直到再次收到 `0x129` 或退出 CAN；角度帧不会将显式停止重新改为发射。切换控制源时停止沿用旧发射状态、清除接管标志和旧更新，目标对齐到当前姿态；重新进入 CAN 后等待新命令。遥控模式使用映射后的发射模式（默认 S1），急停或未就绪时不发射。
 
 ### 2.3 哨兵控制入口
 
@@ -106,7 +107,23 @@ const app_sentry_chassis_state_t *app_chassis_get_state(void);
 
 云台还要求 `drv_imu_filter_is_ready()` 返回 1 才开始上述启动等待。该接口只报告所选算法需要的低通历史是否完成初始化：VQF 检查加速度低通，以及已启用的运动/静止零偏估计所需低通，默认累计约 3 s 新样本；Mahony/EKF 不需要这段启动平均。返回 1 不等于姿态已经收敛或传感器在线，仍须配合反馈时间戳及数值检查。冷启动和重置滤波会重新等待；普通急停只清控制器状态，AHRS 继续运行且历史保留。
 
-云台每个 200 Hz 周期依次处理 CAN 命令转发、遥控器底盘命令发送、姿态状态发送、发射机构控制。`app_sentry_gimbal_chassis_tx_200hz()` 在 DBUS/急停模式下发送 `0x111`；CAN 模式由 `app_gimbal_comm_process()` 转发新的 `0x120`。底盘命令优先于姿态状态提交发送层。
+云台每个 200 Hz 周期依次处理 CAN 命令转发、遥控器底盘命令发送、姿态状态发送、发射机构控制。`app_sentry_gimbal_chassis_tx_200hz()` 负责遥控速度和急停。仅在 CAN 模式且云台就绪时，`app_gimbal_comm_process()` 才基于最近 100 ms 内的 `0x120` 计算并发送 `0x111`。控制源切换时 `app_gimbal_comm_reset_radar()` 丢弃待处理的速度和斜坡状态。
+
+### 2.4 遥控输入
+
+[drv_dbus.h](../Self_core/Drv/Drv_dbus/drv_dbus.h) 可以直接把摇杆、滚轮、拨杆绑定到用户变量，示例见[使用文档第 6 节](USAGE.md#6-遥控器绑定)。
+
+| 接口 | 用法 |
+| --- | --- |
+| `DRV_DBUS_UPDATE(table)` | 取帧并更新绑定数组，各行填 `{RC_CH0, &cmd.speed, 3.0f}`。返回状态须与 `DRV_DBUS_VALID` 比较。传指针时改用 `drv_dbus_port_apply(table, count)`。 |
+| `DRV_DBUS_APPLY(rc, table)` | 按已有快照更新数组，方便同时读取其他量。传指针时用 `drv_dbus_apply(rc, table, count)`。传入 NULL 帧会清零表内目标。 |
+| `drv_dbus_value(rc, input)` | 返回 −1～1。拨杆上、中、下输出 +1、0、−1。 |
+| `drv_dbus_select(rc, input, up, middle, down)` | 按上、中、下挡选值，模拟量以半行程分挡。C11 下全整数或枚举返回 `int32_t`，任一值为浮点数时自动调用 `drv_dbus_selectf` 返回 `float`。无输入返回零。 |
+| `drv_dbus_read_axis(rc, input, deadzone, cut_only, &value)` | 死区 0～659 个原始计数，默认将剩余行程重新铺满。传入 true 保留死区外斜率。返回值表示是否读到本次输入。 |
+
+现有车型通过 [app_input.h](../Self_core/App/common/input/app_input.h) 的 `app_remote_update()` 在 1 kHz 调度中使用一份快照。`app_remote_get()` 取本周期指令，`online` 表示收到完整帧，`source` 决定控制来源。`app_remote_axis_valid()` 区分已绑定轴的有效回中和未启用状态。`app_input_read_keys(APP_INPUT_SOURCE_DBUS)` 在手动模式返回 W/S/A/D 掩码。
+
+机构新增的手动目标可每周期调用 `DRV_DBUS_APPLY(app_remote_manual_data(), controls)`。`app_remote_manual_data()` 仅在手动且在线时返回本周期的原始帧，其余情况返回 `NULL`。该指针只在本周期内使用。已经在本周期取到快照时，无需再调用 `drv_dbus_port_get_data()`。
 
 ## 3. 驱动接口
 
@@ -220,10 +237,12 @@ VQF 的五组低通用 `filter.vqf.lp_initialized[5]` 显式区分启动平均�
 
 | 模块 | 主要接口 | 说明 |
 | --- | --- | --- |
-| DBUS (`drv_dbus.h`) | `drv_dbus_decode(const uint8_t buffer[DRV_DBUS_BUFFER_SIZE], drv_dbus_data_t *data)`、`drv_dbus_port_init()`、`drv_dbus_port_get_data()` | 解码遥控器 18 字节数据；端口负责 USART3 DMA 接收并返回最新有效快照。 |
+| DBUS (`drv_dbus.h`) | `drv_dbus_decode()`、`drv_dbus_port_init()`、`drv_dbus_port_read_snapshot()`、`drv_dbus_port_get_data()` | USART3 DMA + IDLE 接收 18 字节 DBUS 帧，解码保留原始值，按绑定读取输入。 |
 | VOFA (`drv_vofa.h`) | `drv_vofa_pack(data, frame)`、`drv_vofa_port_init()`、`drv_vofa_port_send(data)` | 8 个 `float` 打包为 JustFloat 帧；通过 USART1 非阻塞发送。 |
 | 裁判系统 (`drv_referee.h`) | `drv_referee_init()`、`drv_referee_process(data, len)`、`drv_referee_get_data()`、`drv_referee_port_init()`、`drv_referee_port_process()` | 解析增量字节流、检查 CRC 并提供最新数据快照；端口运行在 USART6。 |
 | 功率计 (`drv_power_measure.h`) | `drv_power_solve(can_data, data)`、`drv_power_port_can_init(hcan, rx_cb)` | 解析 8 字节 CAN 数据；电压和电流以 0.01 V、0.01 A 为单位，`power` 为 W。 |
+
+`drv_dbus_port_read_snapshot(&data, &age_ms)` 原子读取最近一帧和距最近接收事件的毫秒数。仅 `DRV_DBUS_VALID` 返回帧数据，等待首帧、接收错误或超时时数据清零。`drv_dbus_port_get_data()` 返回只读原始帧或 `NULL`，静态快照在下次调用时更新。
 
 VOFA 定义：`DRV_VOFA_CHANNEL_COUNT == 8`，`DRV_VOFA_FRAME_SIZE == 36`。帧内容是 8 个 IEEE-754 `float` 的原始小端字节，后接 `00 00 80 7F`。发送状态为 `DRV_VOFA_OK`、`DRV_VOFA_ERR_BUSY`、`DRV_VOFA_ERR_ARGUMENT` 或 `DRV_VOFA_ERR_UART`。端口持有发送缓冲区；调用方只需提供至少 8 个 `float`。
 

@@ -10,7 +10,7 @@
 
 #include "bsp_can.h"
 #include "bsp_tim.h"
-#include "drv_dbus.h"
+#include "App/common/input/app_input.h"
 #include "lib_math.h"
 #include "app_sentry_velocity_ramp.h"
 
@@ -21,9 +21,8 @@
 // ─── 私有接收状态 ────────────────────────────────
 
 static app_gimbal_comm_rx_t s_rx;
-static volatile uint8_t s_radar_is_pending;
 static volatile uint8_t s_updated_mask;
-static uint8_t s_has_radar_command;
+static volatile uint8_t s_has_radar_command;
 static volatile uint32_t s_radar_command_tick_ms;
 static app_sentry_velocity_ramp_t s_can_chassis_ramp;
 static uint32_t s_test_sequence;
@@ -50,13 +49,13 @@ static void gimbal_forward_chassis_speed_cmd(const app_gimbal_radar_cmd_t *cmd);
 static void on_radar_cmd(uint32_t std_id, uint8_t *data, uint8_t len)
 {
     (void)std_id;
-    if (len < 8) {
+    if (!data || len != sizeof(s_rx.radar_speed)) {
         return;
     }
     memcpy(&s_rx.radar_speed, data, sizeof(s_rx.radar_speed));
     s_updated_mask |= APP_GIMBAL_COMM_UPDATE_RADAR_SPEED;
-    s_radar_command_tick_ms=bsp_tim_get_tick_ms();
-    s_radar_is_pending = 1;
+    s_radar_command_tick_ms = bsp_tim_get_tick_ms();
+    s_has_radar_command = 1U;
 }
 
 static void on_speed_no_shoot(uint32_t std_id, uint8_t *data, uint8_t len)
@@ -139,10 +138,8 @@ static void on_shoot_cmd(uint32_t std_id, uint8_t *data, uint8_t len)
 void app_gimbal_comm_init(void)
 {
     memset(&s_rx, 0, sizeof(s_rx));
-    s_radar_is_pending = 0U;
+    app_gimbal_comm_reset_radar();
     s_updated_mask = 0U;
-    s_has_radar_command = 0U;
-    s_can_chassis_ramp = (app_sentry_velocity_ramp_t){0};
     s_test_sequence = 0U;
     s_test_tx_tick_ms = bsp_tim_get_tick_ms();
 
@@ -179,68 +176,56 @@ uint8_t app_gimbal_comm_read_rx(app_gimbal_comm_rx_t *rx,
 
 uint8_t app_gimbal_comm_dbus_rx(app_gimbal_dbus_input_t *input)
 {
-    const drv_dbus_data_t *dbus;
-
-    if (!input) {
-        return 0U;
-    }
-    dbus = drv_dbus_port_get_data();
-    if (!dbus) {
-        return 0U;
-    }
-
-    input->launcher_mode = dbus->rc.s1;
-    input->chassis_vx_norm = lib_clamp(((float)dbus->rc.ch[0] - DRV_DBUS_CHANNEL_CENTER)
-                                       / DRV_DBUS_CHANNEL_RANGE, -1.0f, 1.0f);
-    input->chassis_vy_norm = lib_clamp(((float)dbus->rc.ch[1] - DRV_DBUS_CHANNEL_CENTER)
-                                       / DRV_DBUS_CHANNEL_RANGE, -1.0f, 1.0f);
-    input->yaw_rate_norm = lib_clamp(((float)dbus->rc.ch[2] - DRV_DBUS_CHANNEL_CENTER)
-                                     / DRV_DBUS_CHANNEL_RANGE, -1.0f, 1.0f);
-    input->pitch_rate_norm = lib_clamp(((float)dbus->rc.ch[3] - DRV_DBUS_CHANNEL_CENTER)
-                                       / DRV_DBUS_CHANNEL_RANGE, -1.0f, 1.0f);
-    input->chassis_omega_norm = lib_clamp(((float)dbus->rc.rolling_wheel
-                                           - DRV_DBUS_CHANNEL_CENTER)
-                                          / DRV_DBUS_CHANNEL_RANGE, -1.0f, 1.0f);
-
-    if (dbus->rc.s2 == DRV_DBUS_SWITCH_UP) {
+    if (!input) return 0U;
+    const app_remote_t *remote = app_remote_get();
+    *input = (app_gimbal_dbus_input_t){
+        .source = APP_GIMBAL_INPUT_ESTOP,
+        .launcher_mode = APP_SENTRY_FIRE_OFF,
+    };
+    if (remote->source == APP_REMOTE_DBUS) {
         input->source = APP_GIMBAL_INPUT_DBUS;
-    } else if (dbus->rc.s2 == DRV_DBUS_SWITCH_MIDDLE) {
+        input->chassis_vx_norm = remote->axis[APP_REMOTE_VX];
+        input->chassis_vy_norm = remote->axis[APP_REMOTE_VY];
+        input->chassis_vx_valid = app_remote_axis_valid(remote, APP_REMOTE_VX);
+        input->chassis_vy_valid = app_remote_axis_valid(remote, APP_REMOTE_VY);
+        input->chassis_omega_norm = remote->axis[APP_REMOTE_OMEGA];
+        input->yaw_rate_norm = remote->axis[APP_REMOTE_YAW];
+        input->pitch_rate_norm = remote->axis[APP_REMOTE_PITCH];
+        if (remote->launcher == APP_REMOTE_LAUNCHER_SPIN) {
+            input->launcher_mode = APP_SENTRY_FIRE_FIR;
+        } else if (remote->launcher == APP_REMOTE_LAUNCHER_FEED) {
+            input->launcher_mode = APP_SENTRY_FIRE_ON;
+        }
+    } else if (remote->source == APP_REMOTE_CAN) {
         input->source = APP_GIMBAL_INPUT_CAN;
-    } else {
-        input->source = APP_GIMBAL_INPUT_ESTOP;
     }
-    return 1U;
+    return remote->online;
+}
+
+void app_gimbal_comm_reset_radar(void)
+{
+    s_has_radar_command = 0U;
+    s_can_chassis_ramp = (app_sentry_velocity_ramp_t){0};
 }
 
 void app_gimbal_comm_process(void)
 {
-    uint32_t irq_state = __get_PRIMASK();
+    /* 对齐或保护期间云台会发急停，不能在同一周期再转发速度。 */
+    const bool enabled = app_remote_get()->source == APP_REMOTE_CAN && app_sentry_gimbal_is_ready();
+    const uint32_t irq_state = __get_PRIMASK();
     __disable_irq();
-    uint8_t is_pending = s_radar_is_pending;
-    app_gimbal_radar_cmd_t cmd = s_rx.radar_speed;
-    uint32_t received_ms=s_radar_command_tick_ms;
-    s_radar_is_pending = 0;
-    __set_PRIMASK(irq_state);
-    app_gimbal_dbus_input_t input = {
-        .source = APP_GIMBAL_INPUT_CAN,
-    };
-    (void)app_gimbal_comm_dbus_rx(&input);
-    if (input.source != APP_GIMBAL_INPUT_CAN) {
+    if (!enabled || (uint32_t)(bsp_tim_get_tick_ms() - s_radar_command_tick_ms) >= 100U) {
         s_has_radar_command = 0U;
+    }
+    const uint8_t valid = s_has_radar_command;
+    const app_gimbal_radar_cmd_t cmd = s_rx.radar_speed;
+    __set_PRIMASK(irq_state);
+    if (!valid) {
         s_can_chassis_ramp = (app_sentry_velocity_ramp_t){0};
         return;
     }
-    /* Re-forwarding an old command must not keep chassis watchdog alive forever. */
-    if ((uint32_t)(bsp_tim_get_tick_ms()-received_ms)>=100U) {
-        s_has_radar_command=0U;
-        s_can_chassis_ramp=(app_sentry_velocity_ramp_t){0};
-        return;
-    }
-    if (is_pending) s_has_radar_command = 1U;
     /* 即使上位机只发送一次速度，也持续推进斜坡并更新坐标变换。 */
-    if (s_has_radar_command) {
-        gimbal_forward_chassis_speed_cmd(&cmd);
-    }
+    gimbal_forward_chassis_speed_cmd(&cmd);
 }
 
 static void gimbal_forward_chassis_speed_cmd(const app_gimbal_radar_cmd_t *cmd)
@@ -252,6 +237,14 @@ static void gimbal_forward_chassis_speed_cmd(const app_gimbal_radar_cmd_t *cmd)
     long vy_rounded;
 
     if (!cmd) {
+        return;
+    }
+    /* 急停保留值必须原样送到底盘，限幅或旋转会将它变成平移指令。 */
+    if (cmd->vx == SENTRY_CHASSIS_ESTOP) {
+        const app_chassis_speed_cmd_t stop = {.vx = SENTRY_CHASSIS_ESTOP};
+        s_can_chassis_ramp = (app_sentry_velocity_ramp_t){0};
+        memcpy(data, &stop, sizeof(data));
+        bsp_can_tx(&hcan1, APP_CHASSIS_CAN_ID_SPEED_CMD, data);
         return;
     }
     memcpy(data, cmd, sizeof(data));

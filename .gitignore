@@ -58,6 +58,7 @@ cmake-build-*/
 /test/
 /tests/*
 !/tests/chassis/
+!/tests/input/
 /tests/chassis/*
 !/tests/chassis/test_can_timeout.c
 !/tests/chassis/stubs/

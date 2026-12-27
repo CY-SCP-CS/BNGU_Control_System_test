@@ -62,6 +62,7 @@ add_executable(${CMAKE_PROJECT_NAME}
         Self_core/App/Armored/chassis/app_Armored_keymap.h
         Self_core/App/common/input/app_input.c
         Self_core/App/common/input/app_input.h
+        Self_core/Config/remote_cfg.h
         Self_core/App/Armored/chassis/app_Armored_cmd.h)
 
 # Add STM32CubeMX generated sources
@@ -175,9 +176,9 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core
 )
 
-# 车型预设与 Keil Target 同名，禁止缺省选择板型或车组。
-set(BNGU_TARGET "" CACHE STRING "Keil 对应的车型和板型")
-set_property(CACHE BNGU_TARGET PROPERTY STRINGS SENTRY_Chassis SENTRY_Gimbal ARMORED_Chassis NAVIGATION_Chassis)
+# 按车型和板型显式选择构建目标。ARMORED_Gimbal 当前仅有 CMake 预设。
+set(BNGU_TARGET "" CACHE STRING "车型和板型")
+set_property(CACHE BNGU_TARGET PROPERTY STRINGS SENTRY_Chassis SENTRY_Gimbal ARMORED_Chassis ARMORED_Gimbal NAVIGATION_Chassis)
 if(BNGU_TARGET STREQUAL "SENTRY_Chassis")
     set(board 0)
     set(robot 2)
@@ -187,6 +188,9 @@ elseif(BNGU_TARGET STREQUAL "SENTRY_Gimbal")
 elseif(BNGU_TARGET STREQUAL "ARMORED_Chassis")
     set(board 0)
     set(robot 0)
+elseif(BNGU_TARGET STREQUAL "ARMORED_Gimbal")
+    set(board 1)
+    set(robot 0)
 elseif(BNGU_TARGET STREQUAL "NAVIGATION_Chassis")
     set(board 0)
     set(robot 3)
@@ -195,6 +199,20 @@ else()
 endif()
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE CURRENT_BOARD=${board} CURRENT_ROBOT=${robot})
 message(STATUS "BNGU target: ${BNGU_TARGET} (CURRENT_BOARD=${board}, CURRENT_ROBOT=${robot})")
+
+# 备用遥控器可使用独立的构建目录和配置文件，不改默认车型映射。
+set(BNGU_REMOTE_PROFILE "" CACHE STRING "相对 Self_core/Config 的可选遥控映射头文件")
+if("${BNGU_REMOTE_PROFILE}" STREQUAL "")
+    message(STATUS "BNGU remote profile: default (remote_cfg.h)")
+else()
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Config/${BNGU_REMOTE_PROFILE}" OR
+       IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Config/${BNGU_REMOTE_PROFILE}")
+        message(FATAL_ERROR "Remote profile not found: ${BNGU_REMOTE_PROFILE}")
+    endif()
+    set_source_files_properties(Self_core/App/common/input/app_input.c PROPERTIES
+        COMPILE_DEFINITIONS "BNGU_REMOTE_PROFILE_HEADER=\"${BNGU_REMOTE_PROFILE}\"")
+    message(STATUS "BNGU remote profile: ${BNGU_REMOTE_PROFILE}")
+endif()
 
 # Remove wrong libob.a library dependency when using cpp files
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)

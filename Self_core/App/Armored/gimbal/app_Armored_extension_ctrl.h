@@ -19,10 +19,11 @@ typedef struct {
     int32_t position_count;        // 跨圈展开后的累计计数
     float   position_mm;     // 相对手动零点的滑块位移，伸出为正
     uint8_t encoder_initialized;
+    uint32_t feedback_ms;          // 最近一帧完整 CAN 反馈的时间
     int32_t target_count;          // 本侧电机的位置目标，与 position_count 同方向
 } app_extension_motor_t;
 void app_armored_extension_init(void);
-// 设置升降架非遥控模式的位置目标，仅计算目标，不驱动升降架。
+// 预置升降架的位置目标（编码器计数），仅在自动模式且反馈有效时执行。
 void app_armored_lift_set_target_count(int32_t target_count);
 extern void app_armored_extension_1khz(int32_t target_count);
 extern app_extension_motor_t motor_left;

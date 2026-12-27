@@ -62,22 +62,24 @@ typedef struct {
     app_gimbal_shoot_cmd_t shoot;          // 0x129。
 } app_gimbal_comm_rx_t;
 
-/** S2 三挡输入源；遥控器的物理挡位从上到下为 1、3、2。 */
+/** 哨兵输入源，数值与已有调试接口兼容。默认挡位见 remote_cfg.h。 */
 typedef enum {
     APP_GIMBAL_INPUT_DBUS  = 1U, // S2 上挡：使用遥控器。
     APP_GIMBAL_INPUT_CAN   = 3U, // S2 中挡：使用 CAN 上位机指令。
     APP_GIMBAL_INPUT_ESTOP = 2U  // S2 下挡：急停。
 } app_gimbal_input_source_t;
 
-/** 遥控器采样值，通信层只归一化，不乘各机构的速度上限。 */
+/** 哨兵控制指令，轴的范围均为 [-1, 1]，由机构换算为实际速度。 */
 typedef struct {
-    app_gimbal_input_source_t source;     // 当前 S2 选择的控制源。
-    float chassis_vx_norm;                 // ch0 归一化后的底盘 x 指令，范围 [-1, 1]。
-    float chassis_vy_norm;                 // ch1 归一化后的底盘 y 指令，范围 [-1, 1]。
-    float chassis_omega_norm;              // 拨轮归一化后的底盘角速度指令，范围 [-1, 1]。
-    float yaw_rate_norm;                   // ch2 归一化后的 yaw 角速度指令，范围 [-1, 1]。
-    float pitch_rate_norm;                 // ch3 归一化后的 pitch 角速度指令，范围 [-1, 1]。
-    uint8_t launcher_mode;                 // S1 三挡发射机构控制字。
+    app_gimbal_input_source_t source;
+    float chassis_vx_norm;
+    float chassis_vy_norm;
+    float chassis_omega_norm;
+    float yaw_rate_norm;
+    float pitch_rate_norm;
+    uint8_t launcher_mode;                 // APP_SENTRY_FIRE_*，未绑定或失效时关闭。
+    bool chassis_vx_valid;                 // 失效时清掉斜坡中的旧速度，正常回中则减速。
+    bool chassis_vy_valid;
 } app_gimbal_dbus_input_t;
 
 /** 接收快照的更新掩码；同一周期可用按位或表示多个新指令。 */
@@ -105,15 +107,18 @@ void app_gimbal_comm_init(void);
 uint8_t app_gimbal_comm_read_rx(app_gimbal_comm_rx_t *rx, uint8_t *updated_mask);
 
 /**
- * @brief  读取 DBUS 并归一化摇杆量，根据 S2 选择控制源。
+ * @brief  将本控制周期的统一输入转换为哨兵指令。
  * @param  input 输出的遥控器快照。
- * @return 1 表示读取成功；输入指针或 DBUS 数据无效时返回 0。
+ * @return 1 表示遥控在线。离线返回 0，仍填写控制源，首帧前可选 CAN，失联后急停。
  */
 uint8_t app_gimbal_comm_dbus_rx(app_gimbal_dbus_input_t *input);
 
+/** 控制源切换时丢弃先前收到的 0x120 和速度斜坡，等待新命令。 */
+void app_gimbal_comm_reset_radar(void);
+
 /**
  * @brief  在 200 Hz 调度中将待处理的 0x120 转为底盘坐标系并转发。
- * @note   仅当 S2 处于 CAN 挡时转发，避免在 CAN 接收中断中发送 CAN。
+ * @note   仅当本周期选择 CAN 时转发，避免在 CAN 接收中断中发送 CAN。
  */
 void app_gimbal_comm_process(void);
 

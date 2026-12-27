@@ -1,6 +1,8 @@
 
 #include "navigation_ctrl.h"
 #include "App/common/communication/app_chassis_comm.h"
+#include "App/common/input/app_input.h"
+#include "Bsp/bsp_tim.h"
 #include "App/Navigation/chassis.h"
 #include "Drv/Drv_imu/drv_imu.h"
 #include "Drv/Drv_dbus/drv_dbus.h"
@@ -12,28 +14,15 @@
 #define NAV_GAME_CONTROLLER_DEADZONE 0.1f
 #define NAV_GAME_CONTROLLER_TIMEOUT_MS 100U
 
-typedef enum {
-    DBUS_CTRL,
-    GAME_CTRLER_CTRL,
-    RECEIVE_CAN1_CTRL,
-}navigation_ctrl_mode_t; //控制模式‘
-
-typedef enum {
-    NAV_FRAME_BODY = 0, // 车体坐标系
-    NAV_FRAME_WORLD,    // 世界坐标系
-} navigation_frame_t;
+#define NAV_CAN_COMMAND_TIMEOUT_MS 100U
+#define NAV_DBUS_LINEAR_MAX_M_S 6.0f
+#define NAV_DBUS_ANGULAR_MAX_RAD_S 6.0f
 
 typedef struct {
     float vx;  // 向前速度，m/s
     float vy;  // 向左速度，m/s
     float wz;  // 逆时针角速度，rad/s
 } navigation_speed_cmd_t;
-
-typedef struct {
-    navigation_frame_t frame;
-    navigation_speed_cmd_t speed_cmd;
-    navigation_ctrl_mode_t mode;
-}navigation_state_t; //导航车状态机
 
 //功能选择状态机
 typedef enum {
@@ -92,12 +81,9 @@ static navigation_uturn_ctrl_t s_uturn_ctrl = {
 static drv_imu_t *imu;
 static float s_imu_elapsed_s;
 static uint8_t s_imu_ready; // 已完成至少一次有效姿态
-static app_chassis_comm_rx_t rx_command;
-static const drv_dbus_data_t *dbus;
-static navigation_state_t navigation_state;
+static app_remote_frame_t s_remote_frame = APP_REMOTE_FRAME_BODY;
 lib_pid_t start_yaw_pid;
 lib_pid_t distance_pid;
-static uint8_t s_start_turn_finished;
 
 //提前加
 #define NAV_START_YAW_CTRL_DT_S        0.005f
@@ -139,8 +125,7 @@ static float s_move_distances_m[2] = {5.4f,5};
 void navigation_ctrl_init(drv_imu_t *imu_instance)
 {
     imu = imu_instance;
-    dbus = NULL;
-    rx_command = (app_chassis_comm_rx_t){0};
+    s_remote_frame = APP_REMOTE_FRAME_BODY;
     s_imu_elapsed_s = 0.0f;
     s_imu_ready = 0U;
 
@@ -151,10 +136,6 @@ void navigation_ctrl_init(drv_imu_t *imu_instance)
     chassis_init();
     drv_dbus_port_init();
     (void)drv_game_controller_uart_init(&huart1);
-
-    navigation_state.frame = NAV_FRAME_BODY;
-    navigation_state.speed_cmd = (navigation_speed_cmd_t){0};
-    navigation_state.mode = DBUS_CTRL;
 
     lib_pid_init(&start_yaw_pid,
                  4.0f, 0.0f, 0,
@@ -170,14 +151,6 @@ void navigation_ctrl_init(drv_imu_t *imu_instance)
              -2,
               2,
              0.0f);
-}
-
-static float navigation_dbus_channel_map(uint16_t channel, float max_value)
-{
-    if (!isfinite(max_value) || max_value < 0.0f) {return 0.0f;}
-
-    float value = ((float)channel - DRV_DBUS_CHANNEL_CENTER) / DRV_DBUS_CHANNEL_RANGE;
-    return lib_clamp(value, -1.0f, 1.0f) * max_value;
 }
 
 /* 驱动已校验摇杆范围 [-1, 1]，沿用原手柄的反向映射，死区外不重缩放。 */
@@ -214,106 +187,74 @@ static void navigation_ahrs_update(float dt)
     }
 }
 
-static void navigation_read_dbus_data(void)
-{
-    dbus = drv_dbus_port_get_data();
-}
-
-static void navigation_mode_choose(void)
-{
-    if (!dbus) {
-        navigation_state.speed_cmd = (navigation_speed_cmd_t){0};
-        chassis_stop();
-        return;
-    }
-
-    switch (dbus->rc.s1) {
-        case 3:
-            navigation_state.mode = DBUS_CTRL; break;
-        case 1:
-            navigation_state.mode = GAME_CTRLER_CTRL; break;
-        case 2:
-            navigation_state.mode = RECEIVE_CAN1_CTRL; break;
-        default:
-             break;
-    }
-
-    if (dbus->rc.s1 == 1 || dbus->rc.s1 == 3) {
-        switch (dbus->rc.s2) {
-        case 3:
-            navigation_state.frame = NAV_FRAME_BODY; break;
-        case 1:
-            navigation_state.frame = NAV_FRAME_WORLD; break;
-        default:
-            break;
-        }
-    }
-
-}
-
 static void navigation_set_speed_cmd(void)
 {
-    navigation_read_dbus_data();
+    const app_remote_t *remote = app_remote_get();
     /* 在导航车的 5 ms 遥控周期内消费串口数据，切档时不积压旧帧。 */
     (void)drv_game_controller_uart_process();
-    if (!dbus) {
-        navigation_state.speed_cmd = (navigation_speed_cmd_t){0};
+
+    if (remote->source == APP_REMOTE_CAN) {
+        /* CAN 指令固定使用车体坐标系，切回遥控时 HOLD 也沿用车体坐标系。 */
+        s_remote_frame = APP_REMOTE_FRAME_BODY;
+        app_chassis_comm_rx_t rx;
+        /* 共享 0x111 发送端时，急停保留值不得换算成倒车速度。 */
+        if (!app_chassis_comm_read_rx(&rx) || !rx.speed_is_valid || rx.speed.vx == INT16_MIN ||
+            (uint32_t)(bsp_tim_get_tick_ms() - rx.speed_rx_tick_ms) >= NAV_CAN_COMMAND_TIMEOUT_MS) {
+            chassis_stop();
+            return;
+        }
+        chassis_ctrl_body(navigation_mm_to_m(rx.speed.vx), navigation_mm_to_m(rx.speed.vy),
+                          rx.speed.vz * APP_CHASSIS_OMEGA_RAD_S_PER_LSB);
+        return;
+    }
+
+    if (remote->source != APP_REMOTE_DBUS && remote->source != APP_REMOTE_GAMEPAD) {
         chassis_stop();
         return;
     }
 
-    navigation_mode_choose();
-    switch (navigation_state.mode) {
-        case DBUS_CTRL:
-            navigation_state.speed_cmd.vx =  navigation_dbus_channel_map(dbus->rc.ch[3],6);
-            navigation_state.speed_cmd.vy =  -navigation_dbus_channel_map(dbus->rc.ch[2],6);
-            navigation_state.speed_cmd.wz =  -navigation_dbus_channel_map(dbus->rc.ch[0],6);
-        if (navigation_state.frame == NAV_FRAME_BODY) {
-            chassis_ctrl_body(navigation_state.speed_cmd.vx,
-                navigation_state.speed_cmd.vy,navigation_state.speed_cmd.wz);}
-        else if (navigation_state.frame == NAV_FRAME_WORLD) {
-            if (!imu || !s_imu_ready || !drv_imu_port_is_online(20U)) {
-                navigation_state.speed_cmd = (navigation_speed_cmd_t){0};
-                chassis_stop();
-                return;
-            }
-            chassis_ctrl_world(navigation_state.speed_cmd.vx,
-                navigation_state.speed_cmd.vy,navigation_state.speed_cmd.wz,imu->euler.yaw);}
-            break;
-
-        case GAME_CTRLER_CTRL: {
-            drv_game_controller_buttons_t game_ctrler;
-            if (!drv_game_controller_uart_read(&game_ctrler, NAV_GAME_CONTROLLER_TIMEOUT_MS)) {
-                navigation_state.speed_cmd = (navigation_speed_cmd_t){0};
-                chassis_stop();
-                return;
-            }
-            navigation_state.speed_cmd.vx = navigation_game_controller_map(game_ctrler.ly);
-            navigation_state.speed_cmd.vy = navigation_game_controller_map(game_ctrler.lx);
-            navigation_state.speed_cmd.wz = navigation_game_controller_map(game_ctrler.rx);
-            const navigation_speed_cmd_t cmd = navigation_state.speed_cmd;
-            if (navigation_state.frame == NAV_FRAME_BODY) {
-                chassis_ctrl_body(cmd.vx, cmd.vy, cmd.wz);
-            } else if (navigation_state.frame == NAV_FRAME_WORLD &&
-                       imu && s_imu_ready && drv_imu_port_is_online(20U)) {
-                chassis_ctrl_world(cmd.vx, cmd.vy, cmd.wz, imu->euler.yaw);
-            } else {
-                navigation_state.speed_cmd = (navigation_speed_cmd_t){0};
-                chassis_stop();
-            }
-            break;
-        }
-
-        case RECEIVE_CAN1_CTRL:
-        navigation_state.frame = NAV_FRAME_BODY;
-        app_chassis_comm_read_rx(&rx_command);
-        navigation_state.speed_cmd.vx =  navigation_mm_to_m(rx_command.speed.vx);
-        navigation_state.speed_cmd.vy =  navigation_mm_to_m(rx_command.speed.vy);
-        navigation_state.speed_cmd.wz =  rx_command.speed.vz * 0.001f;
-        chassis_ctrl_body(navigation_state.speed_cmd.vx,
-                navigation_state.speed_cmd.vy,navigation_state.speed_cmd.wz);
+    /* HOLD 只保留坐标系，每一拍都重新生成速度。 */
+    switch (remote->frame) {
+    case APP_REMOTE_FRAME_BODY:
+    case APP_REMOTE_FRAME_WORLD:
+        s_remote_frame = remote->frame;
+        break;
+    case APP_REMOTE_FRAME_HOLD:
+        break;
+    default:
+        chassis_stop();
+        return;
     }
 
+    navigation_speed_cmd_t cmd;
+    if (remote->source == APP_REMOTE_DBUS) {
+        if (!app_remote_axis_valid(remote, APP_REMOTE_VX) &&
+            !app_remote_axis_valid(remote, APP_REMOTE_VY) &&
+            !app_remote_axis_valid(remote, APP_REMOTE_OMEGA)) {
+            chassis_stop();
+            return;
+        }
+        cmd.vx = remote->axis[APP_REMOTE_VX] * NAV_DBUS_LINEAR_MAX_M_S;
+        cmd.vy = remote->axis[APP_REMOTE_VY] * NAV_DBUS_LINEAR_MAX_M_S;
+        cmd.wz = remote->axis[APP_REMOTE_OMEGA] * NAV_DBUS_ANGULAR_MAX_RAD_S;
+    } else {
+        drv_game_controller_buttons_t game_ctrler;
+        if (!drv_game_controller_uart_read(&game_ctrler, NAV_GAME_CONTROLLER_TIMEOUT_MS)) {
+            chassis_stop();
+            return;
+        }
+        cmd.vx = navigation_game_controller_map(game_ctrler.ly);
+        cmd.vy = navigation_game_controller_map(game_ctrler.lx);
+        cmd.wz = navigation_game_controller_map(game_ctrler.rx);
+    }
+
+    if (s_remote_frame == APP_REMOTE_FRAME_BODY) {
+        chassis_ctrl_body(cmd.vx, cmd.vy, cmd.wz);
+    } else if (imu && s_imu_ready && drv_imu_port_is_online(20U)) {
+        chassis_ctrl_world(cmd.vx, cmd.vy, cmd.wz, imu->euler.yaw);
+    } else {
+        chassis_stop();
+    }
 }
 
 /**
@@ -900,16 +841,6 @@ void navigation_ctrl_1khz(uint8_t count)
             chassis_stop();
             break;
         }
-//单独直行控制
-//        navigation_auto_control();
-//遥控器控制
-//			        if (!s_start_turn_finished) {
-//								Start_control(45.0f);
-//							}
-//							else {
-//  2QW234								Distance_control(0.5f);
-//           navigation_set_speed_cmd();
-//    }
     }
 }
 

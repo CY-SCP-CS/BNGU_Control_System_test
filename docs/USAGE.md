@@ -53,7 +53,7 @@ Keil 工程中，CubeMX 生成的源文件统一放在 `Application/User/Core`�
 
 启动顺序由 `Core/Src/main.c` 管理：HAL 和时钟初始化，初始化 CubeMX 外设，调用 `app_init()` 注册驱动及控制回调，再启动 TIM14 更新中断。主循环持续调用 `app_control_process()`。
 
-TIM14 的控制周期为 1 ms。哨兵云台每周期先更新 IMU AHRS，再运行 yaw/pitch 控制；每 5 个周期运行一次 CAN 命令处理、底盘速度转发和发射机构控制（200 Hz）。哨兵底盘的控制入口为 1 kHz。裁判系统接收数据在底盘板的主循环处理。
+TIM14 的控制周期为 1 ms。接入 DBUS 的板型每周期先刷新一次遥控映射，各机构共享本次结果。哨兵云台随后更新 IMU AHRS 并运行 yaw/pitch 控制，每 5 个周期处理一次 CAN 命令转发、底盘速度发送和发射机构控制（200 Hz）。哨兵底盘的控制入口为 1 kHz。裁判系统接收数据在底盘板的主循环处理。
 
 云台板上电时会校准陀螺仪零偏并建立初始姿态。校准期间保持云台和 IMU 静止；上电后若姿态跳动或零点不稳定，先检查安装牢固度和校准时的振动。
 
@@ -71,11 +71,11 @@ TIM14 的控制周期为 1 ms。哨兵云台每周期先更新 IMU AHRS，再运
 
 哨兵 pitch 的对地目标范围由 `SENTRY_GIMBAL_PITCH_MIN/MAX` 设置；编码器相对机械零位的关节范围单独由 `SENTRY_GIMBAL_PITCH_JOINT_MIN/MAX` 设置，当前同为 −35°～25°。控制器根据平台倾角把关节范围换算成当前可达的对地目标，在关节边界前 5° 逐渐削减向外电流；达到或超出边界时禁止继续向外驱动，允许向内恢复。PID、重力补偿及 CAN 姿态反馈仍使用原有的融合加编码器补偿后的对地姿态。机械零位和关节上下限应按实机标定。
 
-S2 置中挡进入 CAN 控制后，`0x123` 设置绝对 yaw/pitch 而不改变发射状态；`0x127` 设置角度并请求启动摩擦轮、拨弹轮（受 `0x129` 优先级约束）。DLC=8，前后各 4 字节为小端序 `float`，单位 rad。两者切换时采用最后一帧有效角度。角度发射不等待瞄准到位。
+默认映射下，S2 置中挡进入 CAN 控制后，`0x123` 设置绝对 yaw/pitch 而不改变发射状态；`0x127` 设置角度并请求启动摩擦轮、拨弹轮（受 `0x129` 优先级约束）。DLC=8，前后各 4 字节为小端序 `float`，单位 rad。两者切换时采用最后一帧有效角度。角度发射不等待瞄准到位。
 
 停止时发送 `0x129`，DLC=4，数据为 `00 00 00 00`。该命令接管本次 CAN 模式的发射控制，后续角度帧继续瞄准但不会重新开火；重新发射需发送 `FF 00 00 00`。`FF FF 00 00` 只开摩擦轮，`00 FF 00 00` 让拨弹轮反转。
 
-切换控制源时会清除旧发射状态及待处理角度帧。重新进入 CAN 后等待新命令，`0x123` 只更新角度；回到遥控挡后按当前 S1 挡位控制，急停挡停止输出。发射状态会保持到停止命令或控制源切换。
+切换控制源时清除旧发射状态、待处理角度帧和缓存的底盘速度。重新进入 CAN 后等待新命令，`0x123` 只更新角度。回到手动挡后按映射的发射模式控制（默认由 S1 选择），急停挡停止输出。
 
 ### IMU 姿态算法
 
@@ -222,19 +222,127 @@ if (drv_mag_port_read_snapshot(&mag) && mag.online) {
 
 CAN1 负责底盘与云台之间的控制和状态交换；CAN2 连接本板电机和功率计。修改电机 ID、方向或机械零位时，需同时核对 `app_sentry_common.h` 中的配置与线束实际连接。
 
-## 6. 云台控制与遥控器
+## 6. 遥控器绑定
 
-云台输入源由遥控器 S2 决定：
+| 你想做什么 | 从哪里改 |
+| --- | --- |
+| 新车直接控制速度、伸缩或其他变量 | 在自己的控制循环中用 [drv_dbus.h](../Self_core/Drv/Drv_dbus/drv_dbus.h) |
+| 给现有车加一个机构 | 在机构的周期函数里用 `app_remote_manual_data()` 取本周期的手动输入 |
+| 给现有动作换杆、反向或调死区 | 在 [remote_cfg.h](../Self_core/Config/remote_cfg.h) 当前板型下改一行 `BIND_AXIS` |
+| 保留默认配置，再给另一台车单独配一份 | 复制[装甲车换绑示例](../Self_core/Config/armored/armored_remote_wheel.h)，按本节末尾的命令选用 |
 
-| S2 挡位 | 输入源 | 行为 |
-| --- | --- | --- |
-| 上挡 | DBUS | 摇杆控制底盘速度和云台 yaw/pitch 角速度。 |
-| 中挡 | CAN | 使用 CAN1 收到的雷达/上位机命令。 |
-| 下挡 | 急停 | 云台和发射机构输出复位。 |
+### 新车直接绑变量
 
-四个摇杆通道和拨轮会按 DBUS 中心值 1024、范围 660 归一化并限幅到 `[-1, 1]`，之后乘以 `app_sentry_common.h` 中配置的速度上限。没有有效 DBUS 数据时，控制输入默认选择 CAN；确认 CAN 控制端和输入数据符合预期。
+每行填**输入、变量地址、正满幅值**。只写要用的输入，不需要声明车型、登记动作或指定使能开关。
 
-S1 的挡位值直接用于发射机构模式：`1` 停止，`2` 摩擦轮和拨弹轮运行，`3` 仅摩擦轮运行。CAN 命令还可选择拨弹轮反转模式。停止模式将拨弹轮电流清零，并让摩擦轮速度环以零为目标减速；急停或 IMU 未就绪时则复位控制输出。
+```c
+#include "drv_dbus.h"
+
+static float vx, spin, extension;
+static const drv_dbus_binding_t controls[] = {
+    {RC_CH0,   &vx,         3.0f},
+    {RC_WHEEL, &spin,      10.0f},
+    {RC_S1,    &extension,  0.4f},
+};
+
+void update_controls(void)
+{
+    DRV_DBUS_UPDATE(controls);
+}
+```
+
+在 USART3 和 DMA 初始化后调用一次 `drv_dbus_port_init()`。现有接入 DBUS 的板型已完成初始化。每个控制周期在使用目标量前调用 `update_controls()`。
+
+- `RC_CH0`～`RC_CH3` 和 `RC_WHEEL` 连续变化。第一行让 CH0 控制 −3～3 的速度。改成 `{RC_CH2, &vx, -3.0f}` 就能换杆并反向。
+- `RC_S1` 和 `RC_S2` 上、中、下分别输出 +1、0、−1。上例中伸缩速度为 +0.4、0、−0.4。
+- 目标可用 `float`、`volatile float` 或结构体成员。一根杆能控制多个量，同一目标以最后一行为准。未绑定的变量不会被写入。
+- `DRV_DBUS_UPDATE` 返回状态枚举。如需判断是否收到有效帧，写 `DRV_DBUS_UPDATE(controls) == DRV_DBUS_VALID`。每周期调用一次即可。
+- `DRV_DBUS_UPDATE` 和 `DRV_DBUS_APPLY` 直接传数组。封装函数时，数组形参会变成指针，请显式传长度，使用 `drv_dbus_port_apply(table, count)` 或 `drv_dbus_apply(rc, table, count)`。
+
+### 同时控制连续量和三挡量
+
+只取一次快照，速度、挡位和使能就来自同一帧。单个量可以直接赋值。已有绑定表也能用 `DRV_DBUS_APPLY(rc, controls)` 共享这帧。
+
+```c
+#include "drv_dbus.h"
+
+static float spin, extension;
+static int gear;
+static bool enable;
+
+void update_controls(void)
+{
+    const drv_dbus_data_t *rc = drv_dbus_port_get_data();
+    spin      = 8.0f * drv_dbus_value(rc, RC_CH0);
+    extension = drv_dbus_select(rc, RC_S1, 0.45f, 0.20f, -0.10f);
+    gear      = drv_dbus_select(rc, RC_S2, 3, 1, 0);
+    enable    = drv_dbus_select(rc, RC_WHEEL, true, false, false);
+}
+```
+
+`drv_dbus_select` 依次填上、中、下三个值。全为整数或枚举时返回 `int32_t`，含小数时返回 `float`。摇杆和滚轮也能分挡，偏移达到 +330 或 −330 个计数时分别选上、下挡，其间为中挡。
+
+直接绑定和 `drv_dbus_value` 默认零死区。摇杆和滚轮的中心值为 1024，范围为 364～1684。若要消除中心附近的抖动，可将上例的 `spin` 赋值换成 `drv_dbus_read_axis(rc, RC_CH0, 15, false, &spin);`，再用 `spin *= 8.0f;` 换算为实际速度。
+
+无帧或所选输入越界时输出零，即使中挡设为了非零值。接收错误或断联达到 100 ms 时，下一次更新将绑定目标清零。
+
+### 给现有车增加自己的变量
+
+接入 DBUS 的车组已在 1 kHz 调度开头统一采样。将下面的函数放在机构模块中，每周期执行一次。手动以外的控制源或断联时，`app_remote_manual_data()` 返回 `NULL`，驱动会把这些手动目标清零。不要把更新放进只在手动时才执行的分支，也不要跨周期缓存 `rc`。
+
+```c
+#include "App/common/input/app_input.h"
+
+static float manual_speed;
+static const drv_dbus_binding_t controls[] = {
+    {RC_WHEEL, &manual_speed, 2.0f},
+};
+
+void update_manual_targets(void)
+{
+    DRV_DBUS_APPLY(app_remote_manual_data(), controls);
+}
+```
+
+这里的目标变量只存手动指令。机构在手动模式下使用它，切到 CAN 或自动模式后由相应控制源提供目标。需要加挡位时，可把上一例的取帧语句换成 `const drv_dbus_data_t *rc = app_remote_manual_data();`。
+
+### 给现有动作换绑
+
+在 `remote_cfg.h` 中改 `BIND_AXIS(输入, 动作, 倍率, 死区)`，它会同时设置归一化值和有效位。已有动作的物理速度上限仍由对应控制器设置。
+
+- 哨兵用 CH0 调半幅小陀螺转速，写 `BIND_AXIS(RC_CH0, OMEGA, 0.5f, 15);`。若不想同时平移，删掉 CH0 到 VX 的原绑定或用 `BIND_AXIS(RC_NONE, VX, 1.0f, 0);` 覆盖。
+- 同一个拨杆还能保留原有功能。要独占它，先移走原来的控制源、坐标系或其他选择。例如装甲车底盘只有 S1 中挡才是手动，此时 S1 作手动轴会一直输出零。
+
+表内每个开关都按**上、中、下**排列。DBUS 线上编码依次为 `1、3、2`。负号表示反向映射。
+
+| 固件 | 控制源 | 其他开关 | 手动轴 |
+| --- | --- | --- | --- |
+| 哨兵云台 | S2 选手动、CAN、急停 | S1 选停止、仅摩擦轮、摩擦轮及拨弹轮 | CH0 / CH1 平移，滚轮调小陀螺转速，CH2 / CH3 控 yaw / pitch |
+| 装甲车云台 | S1 选手动、自动、自动 | 自动时接收 PC 角度及机构位置目标 | CH0 伸缩，CH1 升降，CH2 / CH3 控 yaw / pitch |
+| 装甲车底盘 | S1 选停止、手动、停止 | S2 选世界坐标、车体坐标、停止 | CH3 前进，−CH2 左移，−CH0 旋转 |
+| 导航车底盘 | S1 选手柄、手动、CAN | S2 选世界坐标、车体坐标、保持坐标系。CAN 固定使用车体坐标 | CH3 前进，−CH2 左移，−CH0 旋转 |
+
+哨兵底盘通过 CAN1 接收云台指令，无需再接 DBUS。装甲车底盘表中为默认的 DBUS 轮控模式。装甲车云台上电仍会独立执行 Yaw 回零，遥控映射在周期控制开始后生效。
+
+### 另存一份配置
+
+**只改一两个动作**时，复制[装甲车滚轮示例](../Self_core/Config/armored/armored_remote_wheel.h)。`app_remote_configure_default(cmd, rc, status)` 先应用当前板型默认值，再用 `BIND_AXIS` 覆盖想改的动作。示例仅将伸缩改到滚轮。滚轮无值时，原来的 CH0 也不会接管伸缩。未覆盖的动作继续用默认绑定。停用动作要用 `RC_NONE`，倍率设为零表示有效回中。
+
+```powershell
+cmake --preset ARMORED_Gimbal_Debug -B build/ARMORED_Gimbal_Wheel_Debug "-DBNGU_REMOTE_PROFILE=armored/armored_remote_wheel.h"
+cmake --build build/ARMORED_Gimbal_Wheel_Debug
+```
+
+**重新定义整套操作**时，可参考[哨兵无滚轮示例](../Self_core/Config/sentry/sentry_remote_no_wheel.h)。S2 上挡手动，其他挡位停止。S1 上挡时 CH0 控平移，中挡调小陀螺转速（最大 ±5 rad/s），下挡停用 CH0。切换前先让 CH0 回中。CH1 和云台双轴仍独立工作。此配置关闭 CAN 控制和发射。默认哨兵仅在开机等待首帧时允许无遥控 CAN 巡扫，断联不会自动切入 CAN。
+
+```powershell
+cmake --preset SENTRY_Gimbal_Debug -B build/SENTRY_Gimbal_NoWheel_Debug "-DBNGU_REMOTE_PROFILE=sentry/sentry_remote_no_wheel.h"
+cmake --build build/SENTRY_Gimbal_NoWheel_Debug
+```
+
+跨板型复制时要调整文件开头的目标检查。自己完整配置装甲或导航底盘时，记得设置坐标系，如 `cmd->frame = APP_REMOTE_FRAME_BODY;`。零初始化的坐标系表示底盘停止。需要同时停用其他手动机构时，也要将 `cmd->source` 设为 `APP_REMOTE_STOP`。
+
+配置文件路径相对 `Self_core/Config`。CMake 会缓存选择，每份配置可用独立构建目录，重新配置时传入 `"-DBNGU_REMOTE_PROFILE="` 可恢复默认。烧录前核对 `BNGU remote profile` 日志和产物路径。使用 PowerShell 和主机 GCC 在仓库根目录运行 `./tests/input/run_tests.ps1`，可用 `-Compiler` 指定 GCC 路径。
 
 ## 7. CAN 控制数据速查
 
@@ -253,7 +361,7 @@ APP 板间数据均使用 CAN1 标准帧。下表列出常用哨兵命令；结�
 | `0x126` / `0x233` | 底盘 | 发射机构反馈 / 云台控制姿态四元数（ZYX，w/x/y/z ×30000）。 |
 | `0x139` | CAN1 监听端 | 与控制和 `0x124` 同源的 yaw、pitch，两个小端序 `float32`，单位度；不含 roll。 |
 
-多字节字段按 STM32 小端序布局。CAN 接收回调只保存最新值；云台 200 Hz 调度中处理待转发的 `0x120`，且仅在 S2 位于 CAN 挡时转发。
+多字节字段按 STM32 小端序布局。云台就绪且当前选择 CAN 时，200 Hz 调度使用最近 100 ms 内的 `0x120` 推进速度斜坡，将平移速度从云台坐标系转换到底盘坐标系后发送 `0x111`。
 
 IMU 位于小 yaw 平台，不随 pitch 转动，先消除固定竖装旋转，再沿用等效水平 IMU 的云台轴映射：控制 pitch 为补偿后的 IMU roll 加上 pitch 编码器相对机械零位的角度；yaw 为补偿后的 IMU yaw，云台 roll 为负的补偿后 IMU pitch。`0x124`（rad）、`0x139`（度）和 `0x233`（ZYX 四元数）均取同一组控制姿态，状态发送始终按 200 Hz 调度，不要求接入小电脑或选择 CAN 控制源。四元数解码须除以 30000、归一化并按 ZYX 反解。坐标定义、编码器补偿模型及帧布局详见 [CAN 协议](CAN_Protocol.md#云台姿态的统一基准)。
 
@@ -276,13 +384,13 @@ VOFA 端串口设为 115200 baud、8N1，数据格式选择 JustFloat 并添加 
 1. **固件构建失败**：检查 CMake、Ninja 和 `arm-none-eabi-gcc` 是否可执行；切换板型后使用干净的构建缓存。
 2. **CAN 无反馈**：确认 CAN1/CAN2 接线、终端电阻、波特率及电机反馈 ID；检查板型对应的 CAN 过滤器和总线选择。
 3. **云台 IMU 无更新**：检查 BMI088 的 SPI1 连线、PA4/PB0 片选、DMA 配置，以及校准期间是否保持静止。
-4. **DBUS 无输入**：检查 USART3 RX 和接收 DMA；S2 下挡会触发急停，上挡使用 DBUS，中挡使用 CAN。
+4. **DBUS 无输入**时，先检查 USART3 RX、DMA 和实际编译的映射。默认哨兵 S2 下挡急停，上挡使用 DBUS，中挡使用 CAN。
 5. **两板控制不通**：先确认 CAN1 物理链路，再按 `0x120`/`0x111`、`0x119` 和云台反馈 ID 检查报文方向与格式。
 6. **VOFA 曲线无数据**：检查 USART1 TX 到上位机 RX 的连接；串口设为 115200 baud、8N1，解析选择 JustFloat，并配置 8 个通道。
 
 调试时可在 `app_control_1khz()`、哨兵控制入口、CAN RX 回调和 VOFA 发送结果处设置断点。底盘和云台的电机 ID、电机方向、编码器零位、PID 参数及限位均以 `Self_core/App/sentry/app_sentry_common.h` 和相应控制文件为准。
 
-遥控器控制底盘时，断点应放在 `gimbal_send_chassis_cmd()`；`gimbal_forward_chassis_speed_cmd()` 专用于小电脑 `0x120` 转发，S2 上挡不会进入该分支。云台每 5 ms 先提交底盘命令，再提交姿态反馈；CAN1 软件缓冲处理三个硬件邮箱不足的情况。
+遥控器控制哨兵底盘时可在 `gimbal_send_chassis_cmd()` 观察发送。`gimbal_forward_chassis_speed_cmd()` 专用于小电脑 `0x120` 转发，手动模式会跳过该分支。云台每 5 ms 先提交底盘命令，再提交姿态反馈。CAN1 软件缓冲处理三个硬件邮箱不足的情况。
 
 可在 Watch 中检查以下字段（累计计数应让程序运行一段时间后再暂停比较）：
 

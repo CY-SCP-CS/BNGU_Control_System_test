@@ -4,6 +4,7 @@
  */
 #include "app_Armored_ctrl.h"
 #include "App/Armored/chassis/app_Armored_cmd.h"
+#include "App/common/input/app_input.h"
 #include "drv_imu.h"
 #include "Drv/Drv_dbus/drv_dbus.h"
 #include "Drv/Drv_game_controller/drv_game_controller.h"
@@ -128,13 +129,10 @@ typedef struct {
 } armored_ctrl_t;
 
 static armored_ctrl_t s_ctrl; //总状态机实例
-static armored_cmd_t s_cmd;   //接收键盘映射的底盘命令意图
 static drv_imu_t *s_imu;
 static float s_imu_elapsed_s;
 static uint8_t s_imu_ready;
 static drv_game_controller_buttons_t game_ctrler;
-static const drv_dbus_data_t *dbus;
-
 
 static void armored_ahrs_init(drv_imu_t *imu)
 {
@@ -167,11 +165,6 @@ static void armored_ahrs_update(float dt)
         s_imu_elapsed_s = 0.0f;
         s_imu_ready = isfinite(s_imu->euler.yaw);
     }
-}
-
-static void Armored_read_dbus_data(void)
-{
-    dbus = drv_dbus_port_get_data();
 }
 
 static uint8_t Armored_read_game_controller_data(void)
@@ -240,7 +233,6 @@ void app_armored_ctrl_init(drv_imu_t *imu)
 {
     if (!imu) {return;}
     armored_ahrs_init(imu);
-    dbus = NULL;
     drv_dbus_port_init();
     drv_game_controller_uart_init(&huart1);
     joint_motor_init();
@@ -453,10 +445,11 @@ volatile armored_ctrl_temp_t armored_ctrl_temp = {
 #define ARMORED_TEMP_WHEEL_DBUS 1
 #define ARMORED_TEMP_WHEEL_GAMEPAD 2
 #define ARMORED_TEMP_WHEEL_DBUS_KEYBROAD 3
+#ifndef ARMORED_TEMP_WHEEL_SOURCE
 #define ARMORED_TEMP_WHEEL_SOURCE ARMORED_TEMP_WHEEL_DBUS
+#endif
 #define ARMORED_TEMP_DBUS_LINEAR_MAX 3.0f  // m/s
 #define ARMORED_TEMP_DBUS_ANGULAR_MAX 2.0f // rad/s
-#define ARMORED_TEMP_DBUS_DEADZONE 15.0f   // 摇杆原始值
 
 typedef enum {
     TEMP_MIT_WAIT_FEEDBACK = 0,
@@ -481,6 +474,7 @@ void app_armored_ctrl_init_temp(drv_imu_t *imu)
         (void)joint_motor_MIT_mode_enter();
     }
     s_temp_divider = 0U;
+    s_ctrl.speed_ramp = (armored_speed_ramp_t){0};
     s_temp_send_count = 0U;
     s_ctrl.normal_mode.joint_mode = JOINT_MODE_POSITION;
     normal_mit_steps_init();
@@ -607,33 +601,52 @@ void app_armored_ctrl_vofa_send_power_meter_temp(void)
 }
 
 
-/** 将 DBUS 摇杆映射到 [-1, 1]，回中死区输出为 0。 */
-static float armored_dbus_axis_temp(uint16_t channel)
+static void armored_wheel_apply_temp(app_remote_frame_t frame, float vx, float vy, float wz)
 {
-    const float centered = (float)channel - DRV_DBUS_CHANNEL_CENTER;
-    const float magnitude = lib_remap_clamp(fabsf(centered), ARMORED_TEMP_DBUS_DEADZONE,
-                                            DRV_DBUS_CHANNEL_RANGE, 0.0f, 1.0f);
-    return copysignf(magnitude, centered);
-}
-
-static void armored_wheel_dbus_ctrl_temp(void)
-{
-    Armored_read_dbus_data();
-    if (!dbus || dbus->rc.s1 != DRV_DBUS_SWITCH_MIDDLE) {
-        (void)mecanum_stop();
-        return;
-    }
-
-    const float vx = ARMORED_TEMP_DBUS_LINEAR_MAX * armored_dbus_axis_temp(dbus->rc.ch[3]);
-    const float vy = -ARMORED_TEMP_DBUS_LINEAR_MAX * armored_dbus_axis_temp(dbus->rc.ch[2]);
-    const float wz = -ARMORED_TEMP_DBUS_ANGULAR_MAX * armored_dbus_axis_temp(dbus->rc.ch[0]);
-    if (dbus->rc.s2 == DRV_DBUS_SWITCH_MIDDLE) {
+    if (frame == APP_REMOTE_FRAME_BODY) {
         (void)mecanum_ctrl_body(vx, vy, wz, 0.0f);
-    } else if (dbus->rc.s2 == DRV_DBUS_SWITCH_UP && s_imu_ready && drv_imu_port_is_online(20U)) {
+    } else if (frame == APP_REMOTE_FRAME_WORLD && s_imu && s_imu_ready && drv_imu_port_is_online(20U)) {
         (void)mecanum_ctrl_world(vx, vy, wz, s_imu->euler.yaw, 0.0f);
     } else {
         (void)mecanum_stop();
     }
+}
+
+static void armored_wheel_dbus_ctrl_temp(void)
+{
+    const app_remote_t *remote = app_remote_get();
+    if (remote->source != APP_REMOTE_DBUS ||
+        (!app_remote_axis_valid(remote, APP_REMOTE_VX) &&
+         !app_remote_axis_valid(remote, APP_REMOTE_VY) &&
+         !app_remote_axis_valid(remote, APP_REMOTE_OMEGA))) {
+        (void)mecanum_stop();
+        return;
+    }
+
+    const float vx = ARMORED_TEMP_DBUS_LINEAR_MAX * remote->axis[APP_REMOTE_VX];
+    const float vy = ARMORED_TEMP_DBUS_LINEAR_MAX * remote->axis[APP_REMOTE_VY];
+    const float wz = ARMORED_TEMP_DBUS_ANGULAR_MAX * remote->axis[APP_REMOTE_OMEGA];
+    armored_wheel_apply_temp(remote->frame, vx, vy, wz);
+}
+
+static void armored_wheel_keyboard_ctrl_temp(void)
+{
+    /* 松键正常减速，失联或切到停止挡时清除斜坡，避免重新使能后沿用旧速度。 */
+    const app_remote_t *remote = app_remote_get();
+    if (!remote->online || remote->source != APP_REMOTE_DBUS) {
+        s_ctrl.target_vx = 0.0f;
+        s_ctrl.target_vy = 0.0f;
+        s_ctrl.speed_ramp = (armored_speed_ramp_t){0};
+        (void)mecanum_stop();
+        return;
+    }
+
+    armored_cmd_t cmd;
+    armored_keymap_read_cmd_tmp(&cmd);
+    s_ctrl.target_vx = cmd.vx;
+    s_ctrl.target_vy = cmd.vy;
+    armored_speed_ramp_update(0.004f);
+    (void)mecanum_ctrl_body(s_ctrl.speed_ramp.vx, s_ctrl.speed_ramp.vy, 0.0f, 0.0f);
 }
 
 static float armored_gamepad_axis(float value)
@@ -723,21 +736,15 @@ void app_armored_ctrl_1khz_temp(void)
         app_armored_super_cap_update_control(mecanum_feedback_is_fresh(),1);
         if (ARMORED_TEMP_WHEEL_SOURCE == ARMORED_TEMP_WHEEL_DBUS) {
             armored_wheel_dbus_ctrl_temp();
-        } else if (ARMORED_TEMP_WHEEL_SOURCE == ARMORED_TEMP_WHEEL_GAMEPAD &&
-                   !armored_wheel_gamepad_update_temp()) {
-            (void)mecanum_stop();
         } else if (ARMORED_TEMP_WHEEL_SOURCE == ARMORED_TEMP_WHEEL_DBUS_KEYBROAD) {
-            armored_keymap_read_cmd_tmp(&s_cmd);
-            s_ctrl.target_vx = s_cmd.vx;
-            s_ctrl.target_vy = s_cmd.vy;
-            armored_speed_ramp_update(0.004f);
-            mecanum_ctrl_body(s_ctrl.speed_ramp.vx, s_ctrl.speed_ramp.vy,0.0f,0.0f);
-        }else {
-            if (game_ctrler.rb) {
-                (void)mecanum_ctrl_world(armored_ctrl_temp.vx, armored_ctrl_temp.vy, armored_ctrl_temp.wz,s_imu->euler.yaw, 0.0f);
-            }
-            else{ (void)mecanum_ctrl_body(armored_ctrl_temp.vx, armored_ctrl_temp.vy, armored_ctrl_temp.wz, 0.0f);}
-
+            armored_wheel_keyboard_ctrl_temp();
+        } else if (ARMORED_TEMP_WHEEL_SOURCE == ARMORED_TEMP_WHEEL_MONITOR ||
+                   (ARMORED_TEMP_WHEEL_SOURCE == ARMORED_TEMP_WHEEL_GAMEPAD &&
+                    armored_wheel_gamepad_update_temp())) {
+            const app_remote_frame_t frame = game_ctrler.rb ? APP_REMOTE_FRAME_WORLD : APP_REMOTE_FRAME_BODY;
+            armored_wheel_apply_temp(frame, armored_ctrl_temp.vx, armored_ctrl_temp.vy, armored_ctrl_temp.wz);
+        } else {
+            (void)mecanum_stop();
         }
         app_armored_ctrl_vofa_send_power_meter_temp();
         app_armored_super_cap_tx_step();
