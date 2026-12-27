@@ -13,6 +13,8 @@
 #include "drv_power_measure.h"
 #include "drv_super_cap.h"
 #include "app_sentry_common.h"
+#include "app_sentry_velocity_ramp.h"
+#include "app_sentry_power_model.h"
 
 /** 单个舵轮的转向和驱动状态。 */
 typedef struct {
@@ -51,6 +53,7 @@ enum { M_DRIVE_R = 0, M_DRIVE_L = 1, M_STEER_L = 2, M_STEER_R = 3 };
 typedef struct {
     uint16_t angle;
     int16_t speed;
+    int16_t current;
 } app_sentry_chassis_motor_feedback_t;
 
 /** 电机反馈快照、CAN 接收缓冲、电流输出和驱动前馈。 */
@@ -66,6 +69,7 @@ typedef struct {
     app_sentry_swerve_wheel_t wheel_cur[2]; // 当前舵轮状态。
     app_sentry_swerve_wheel_t wheel_tar[2]; // 目标舵轮状态。
     app_sentry_chassis_speed_t cmd_speed; // 限幅后的原始速度指令。
+    app_sentry_velocity_ramp_t planar_ramp;
     app_sentry_chassis_speed_t tar_speed; // 斜坡后的车体目标速度，兼作斜坡历史状态。
     app_sentry_chassis_speed_t cur_speed; // 正运动学估算的车体速度。
     lib_lpf_t omega_tx_lpf; // CAN1 角速度反馈低通滤波器。
@@ -75,6 +79,8 @@ typedef struct {
 typedef struct {
     drv_power_data_t rx; // 功率计 CAN 接收缓冲。
     lib_lpf_t measure_lpf; // 实测功率低通滤波器。
+    app_sentry_power_model_config_t model_config;
+    app_sentry_power_model_result_t model;
     float measured_power; // 滤波后的实测功率，W。
     float tar_power; // 功率控制目标，W。
     float scale; // 电机电流缩放系数，范围 0~1。

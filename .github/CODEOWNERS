@@ -1,0 +1,9 @@
+# 公共框架、工程配置及未单独指定的文件。
+* @CY-SCP-CS
+
+# 车型与应用模块。
+/Self_core/App/Armored/ @Niuiuiuiu @CY-SCP-CS
+/Self_core/App/Armored/gimbal/ @JingxinLi0704 @Niuiuiuiu @CY-SCP-CS
+/Self_core/App/Navigation/ @JingxinLi0704 @CY-SCP-CS
+/Self_core/App/sentry/chassis/ @fengmolidu @CY-SCP-CS
+/Self_core/App/sentry/gimbal/ @Wilson-jpg-max @CY-SCP-CS

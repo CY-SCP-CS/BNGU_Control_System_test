@@ -3,7 +3,8 @@
 /** @file drv_imu_vqf.c
  *  @brief VQF 六轴 C 移植：惯性系加速度滤波、倾角修正、运动/静止零偏估计。
  *  @note  基于 dlaidig/vqf 的 vqf/cpp/vqf.cpp，版本与许可见 VQF_LICENSE.txt。
- *         输入加速度为 g，内部换算为 m/s^2。未接入磁力计和磁场干扰拒绝。
+ *         输入加速度为 g，内部换算为 m/s^2。
+ *         本文件保留六轴核心；磁航向与模长/倾角门限由 drv_imu.c 输出层处理。
  */
 #include "drv_imu_filter_internal.h"
 

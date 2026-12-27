@@ -37,17 +37,32 @@ add_executable(${CMAKE_PROJECT_NAME}
         Self_core/Drv/Drv_motor/drv_motor_dm_reg.h
         Self_core/App/Armored/chassis/app_Armored_mecanum.c
         Self_core/App/Armored/chassis/app_Armored_mecanum.h
-        Self_core/App/Armored/Armored_cfg.h
+        Self_core/Config/armored/armored_cfg.h
         Self_core/App/Armored/chassis/app_Armored_joint.c
         Self_core/App/Armored/chassis/app_Armored_joint.h
+        Self_core/App/Armored/chassis/app_Armored_ctrl.c
+        Self_core/App/Armored/chassis/app_Armored_ctrl.h
         Self_core/App/Navigation/chassis.c
         Self_core/App/Navigation/chassis.h
-        Self_core/App/Navigation/Navigation_cfg.h
+        Self_core/Config/navigation/navigation_cfg.h
         Self_core/App/Navigation/navigation_ctrl.c
         Self_core/App/Navigation/navigation_ctrl.h
         Self_core/Drv/Drv_game_controller/drv_game_controller.h
         Self_core/Drv/Drv_game_controller/drv_game_controller.c
-        Self_core/Drv/Drv_game_controller/drv_game_controller_port.c)
+        Self_core/Drv/Drv_game_controller/drv_game_controller_port.c
+        Self_core/App/Armored/chassis/app_Armored_super_cap.c
+        Self_core/App/Armored/chassis/app_Armored_super_cap.h
+        Self_core/Drv/Drv_referee/drv_video_link.c
+        Self_core/Drv/Drv_referee/drv_video_link.h
+        Self_core/Drv/Drv_referee/drv_video_link_port.c
+        Self_core/App/Armored/gimbal/app_Armored_gimbal.c
+        Self_core/App/Armored/gimbal/app_Armored_extension_ctrl.c
+        Self_core/App/Armored/gimbal/app_Armored_extension_ctrl.h
+        Self_core/App/Armored/chassis/app_Armored_keymap.c
+        Self_core/App/Armored/chassis/app_Armored_keymap.h
+        Self_core/App/common/input/app_input.c
+        Self_core/App/common/input/app_input.h
+        Self_core/App/Armored/chassis/app_Armored_cmd.h)
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
@@ -74,6 +89,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # ─── DRV ────────────────────────────────────────
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_buzzer/drv_buzzer.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_buzzer/drv_buzzer_port.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_servo/drv_servo_port.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_dbus/drv_dbus.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_dbus/drv_dbus_port.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/Drv/Drv_imu/drv_imu.c
@@ -114,6 +130,12 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/common/system/app_init.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/chassis/app_sentry_chassis.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/app_sentry_gimbal.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/identification/app_sentry_yaw_uart.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/identification/app_sentry_yaw_experiment.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/identification/app_sentry_yaw_id.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/app_sentry_yaw_eso.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/app_sentry_yaw_kf.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/sentry/gimbal/app_sentry_yaw_mpc.c
 )
 
 # Add include paths
@@ -155,10 +177,26 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Self_core
 )
 
-# Add project symbols (macros)
-target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE
-    # Add user defined symbols
-)
+# 车型预设与 Keil Target 同名，禁止缺省选择板型或车组。
+set(BNGU_TARGET "" CACHE STRING "Keil 对应的车型和板型")
+set_property(CACHE BNGU_TARGET PROPERTY STRINGS SENTRY_Chassis SENTRY_Gimbal ARMORED_Chassis NAVIGATION_Chassis)
+if(BNGU_TARGET STREQUAL "SENTRY_Chassis")
+    set(board 0)
+    set(robot 2)
+elseif(BNGU_TARGET STREQUAL "SENTRY_Gimbal")
+    set(board 1)
+    set(robot 2)
+elseif(BNGU_TARGET STREQUAL "ARMORED_Chassis")
+    set(board 0)
+    set(robot 0)
+elseif(BNGU_TARGET STREQUAL "NAVIGATION_Chassis")
+    set(board 0)
+    set(robot 3)
+else()
+    message(FATAL_ERROR "Missing or invalid BNGU_TARGET '${BNGU_TARGET}'. See cmake --list-presets.")
+endif()
+target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE CURRENT_BOARD=${board} CURRENT_ROBOT=${robot})
+message(STATUS "BNGU target: ${BNGU_TARGET} (CURRENT_BOARD=${board}, CURRENT_ROBOT=${robot})")
 
 # Remove wrong libob.a library dependency when using cpp files
 list(REMOVE_ITEM CMAKE_C_IMPLICIT_LINK_LIBRARIES ob)
