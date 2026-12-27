@@ -97,6 +97,19 @@ typedef struct {
     float current; // 本周期前馈电流指令。
 } app_sentry_gimbal_pitch_ff_t;
 
+/** 摩擦轮前馈在线参数；Keil Watch 可直接修改该结构体成员。 */
+typedef struct {
+    float ff_gain; // 正常速度前馈增益，电流/(rad/s)。
+    float ff_limit; // 正常速度前馈电流限幅。
+    float fire_load_ff; // FIRE_ON 供弹持续负载前馈电流。
+    float impact_drop_threshold; // 5 ms 内掉速检测阈值，rad/s。
+    float impact_gain; // 掉速冲击补偿增益，电流/(rad/s)。
+    float impact_limit; // 掉速冲击补偿电流限幅。
+    float impact_decay; // 每个 200 Hz 控制周期的补偿衰减系数。
+} app_sentry_gimbal_friction_tune_t;
+
+extern volatile app_sentry_gimbal_friction_tune_t g_sentry_friction_tune;
+
 /** 云台协议输入与控制器内部目标。 */
 typedef struct {
     app_sentry_gimbal_cmd_t data; // 当前控制输入。

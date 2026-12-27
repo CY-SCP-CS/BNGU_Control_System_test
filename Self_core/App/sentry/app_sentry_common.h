@@ -120,7 +120,14 @@ typedef struct {
 #define SENTRY_CAN_GIMBAL_TX_LAUNCH 0x200U // [左摩擦、拨弹、右摩擦] 电流帧。
 
 #define SENTRY_DISC_TAR_SPEED     400.0f // 拨弹轮目标角速度，rad/s。
-#define SENTRY_FRICTION_TAR_SPEED 750.0f // 摩擦轮目标角速度，rad/s。
+#define SENTRY_FRICTION_TAR_SPEED 700.0f // 摩擦轮目标角速度，rad/s。
+#define SENTRY_FRICTION_FF_GAIN 1.0f // 摩擦轮速度前馈增益，电流/(rad/s)。
+#define SENTRY_FRICTION_FF_LIMIT 3000.0f // 摩擦轮速度前馈电流限幅。
+#define SENTRY_FRICTION_FIRE_LOAD_FF 1000.0f // FIRE_ON 供弹持续负载前馈电流。
+#define SENTRY_FRICTION_IMPACT_DROP_THRESHOLD 4.0f // 5 ms 内转速突降检测阈值，rad/s。
+#define SENTRY_FRICTION_IMPACT_GAIN 40.0f // 掉速冲击补偿增益，电流/(rad/s)。
+#define SENTRY_FRICTION_IMPACT_LIMIT 3000.0f // 掉速冲击补偿电流限幅。
+#define SENTRY_FRICTION_IMPACT_DECAY 0.80f // 每个 200 Hz 控制周期的补偿衰减系数。
 
 /** 云台接收指令的控制方式。 */
 typedef enum {
