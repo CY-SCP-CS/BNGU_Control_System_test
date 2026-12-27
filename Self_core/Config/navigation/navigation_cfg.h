@@ -1,7 +1,7 @@
-//
-// Created by 33140 on 2026/11/3.
-//
-
+/**
+ * @file    navigation_cfg.h
+ * @brief   导航车电机与底盘参数
+ */
 #ifndef BNGU_CONTROL_SYSTEM_NAVIGATION_CFG_H
 #define BNGU_CONTROL_SYSTEM_NAVIGATION_CFG_H
 
