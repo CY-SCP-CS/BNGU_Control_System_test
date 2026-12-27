@@ -4,6 +4,10 @@
  * @note    控制流程：底盘指令 → 直行平移斜坡/自转旁路 + 旋转斜坡 → 逆运动学 → 正运动学 → 车体 PID →
  *          力/力矩分配 → 驱动前馈与轮级 PID → 功率缩放 → CAN2 电流输出。
  */
+#include "project_cfg.h"
+
+#if CURRENT_BOARD == BOARD_CHASSIS
+
 #include "app_sentry_chassis.h"
 #include "app_sentry_velocity_ramp.h"
 #include "app_sentry_power_model.h"
@@ -1082,3 +1086,5 @@ static void chassis_can1_tx(void)
     (void)app_chassis_comm_power_tx(power_x100);
     (void)app_chassis_comm_omega_tx(s_motion_state.omega_tx_lpf.out);
 }
+
+#endif /* CURRENT_BOARD == BOARD_CHASSIS */
