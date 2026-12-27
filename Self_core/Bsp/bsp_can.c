@@ -233,6 +233,13 @@ void bsp_can_rx_reg(CAN_HandleTypeDef *hcan, uint32_t std_id,
     table->count++;//正常添加
 }
 
+static bsp_can_observer_t s_rx_observer;
+
+void bsp_can_set_observer(bsp_can_observer_t observer)
+{
+    s_rx_observer = observer;
+}
+
 void bsp_can_rx_irq_handler(CAN_HandleTypeDef *hcan)
 {
     CAN_RxHeaderTypeDef rx_hdr;
@@ -244,6 +251,13 @@ void bsp_can_rx_irq_handler(CAN_HandleTypeDef *hcan)
         return;
     }
 
+    if (rx_hdr.RTR != CAN_RTR_DATA || rx_hdr.DLC > 8U) return;
+    uint8_t extended = rx_hdr.IDE == CAN_ID_EXT;
+    if (s_rx_observer) {
+        s_rx_observer(hcan, extended ? rx_hdr.ExtId : rx_hdr.StdId, extended, data, rx_hdr.DLC);
+    }
+    /* HAL only initializes StdId for standard frames. */
+    if (extended || !table) return;
     for (i = 0; i < table->count; i++) {
         if (table->entries[i].std_id == rx_hdr.StdId) {
             table->entries[i].callback(rx_hdr.StdId, data, rx_hdr.DLC);

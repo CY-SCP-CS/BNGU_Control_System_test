@@ -450,11 +450,15 @@ void app_sentry_chassis_init(void)
     bsp_can_rx_reg(&hcan2, SENTRY_CAN_CHASSIS_STEER_L, on_motor_feedback);
     bsp_can_rx_reg(&hcan2, SENTRY_CAN_CHASSIS_STEER_R, on_motor_feedback);
     bsp_can_rx_reg(&hcan2, SENTRY_CAN_CHASSIS_POWER, on_power_measure_feedback);
+#if SENTRY_CHASSIS_VOFA_DEBUG_ENABLE
+    bsp_can_rx_reg(&hcan2, DRV_POWER_CAN_ID_XTQZ, probe_xtqz_meter);
+#endif
     drv_super_cap_port_can_init(&hcan2, on_super_cap_feedback);
     chassis_debug_publish();
 }
 void app_sentry_chassis_ctrl(void)
 {
+    chassis_vofa_begin_tick();
     app_chassis_comm_rx_t comm_rx;
     app_chassis_speed_cmd_t can_cmd;
     uint32_t irq_state = __get_PRIMASK();
@@ -498,7 +502,7 @@ void app_sentry_chassis_ctrl(void)
 #endif
         chassis_yaw_update(1U,0U);
         /* TEMP_CHASSIS_VOFA_BEGIN 04_ESTOP_SEND */
-        chassis_vofa_debug_send(&comm_rx, is_emergency_stop);
+        chassis_vofa_debug_send(&comm_rx, is_emergency_stop, rx_ms);
         /* TEMP_CHASSIS_VOFA_END 04_ESTOP_SEND */
         chassis_debug_publish();
         return;
@@ -578,7 +582,12 @@ void app_sentry_chassis_ctrl(void)
     wheel_control();
     power_apply_limit();
 
-    chassis_can2_tx();
+#if SENTRY_CHASSIS_VOFA_DEBUG_ENABLE
+    if (!chassis_scan_skip_motor_tx())
+#endif
+    {
+        chassis_can2_tx();
+    }
     if (is_can1_tx_due) {
         chassis_can1_tx();
     }
@@ -589,7 +598,7 @@ void app_sentry_chassis_ctrl(void)
     power_publish();
 
     /* TEMP_CHASSIS_VOFA_BEGIN 03_SEND */
-    chassis_vofa_debug_send(&comm_rx, is_emergency_stop);
+    chassis_vofa_debug_send(&comm_rx, is_emergency_stop, rx_ms);
     /* TEMP_CHASSIS_VOFA_END 03_SEND */
     chassis_debug_publish();
 }
@@ -622,6 +631,9 @@ static void on_power_measure_feedback(uint32_t std_id, uint8_t *data, uint8_t le
 {
     drv_power_data_t measured_power;
 
+#if SENTRY_CHASSIS_VOFA_DEBUG_ENABLE
+    ++s_probe_rx.frames_212;
+#endif
     if (std_id != SENTRY_CAN_CHASSIS_POWER || !data || len != 8U) {
         return;
     }
@@ -1063,14 +1075,24 @@ static void chassis_can2_tx(void)
     frame[1] = LIB_LO_BYTE(s_motor_state.current[M_DRIVE_R]);
     frame[2] = LIB_HI_BYTE(s_motor_state.current[M_DRIVE_L]);
     frame[3] = LIB_LO_BYTE(s_motor_state.current[M_DRIVE_L]);
-    (void)bsp_can_tx(&hcan2, SENTRY_CAN_CHASSIS_TX_DRIVE, frame);
+    uint8_t drive_status = bsp_can_tx(&hcan2, SENTRY_CAN_CHASSIS_TX_DRIVE, frame);
+#if SENTRY_CHASSIS_VOFA_DEBUG_ENABLE
+    if ((chassis_vofa_mode == 11U || chassis_vofa_mode == 12U) && drive_status == 0U) ++s_scan_tx.drive_accepted;
+#else
+    (void)drive_status;
+#endif
 /* 0x1FF：[左转向、右转向]电流帧。 */
     memset(frame, 0, sizeof(frame));
     frame[0] = LIB_HI_BYTE(s_motor_state.current[M_STEER_L]);
     frame[1] = LIB_LO_BYTE(s_motor_state.current[M_STEER_L]);
     frame[2] = LIB_HI_BYTE(s_motor_state.current[M_STEER_R]);
     frame[3] = LIB_LO_BYTE(s_motor_state.current[M_STEER_R]);
-    (void)bsp_can_tx(&hcan2, SENTRY_CAN_CHASSIS_TX_STEER, frame);
+    uint8_t steer_status = bsp_can_tx(&hcan2, SENTRY_CAN_CHASSIS_TX_STEER, frame);
+#if SENTRY_CHASSIS_VOFA_DEBUG_ENABLE
+    if ((chassis_vofa_mode == 11U || chassis_vofa_mode == 12U) && steer_status == 0U) ++s_scan_tx.steer_accepted;
+#else
+    (void)steer_status;
+#endif
 }
 
 static void chassis_can1_tx(void)
