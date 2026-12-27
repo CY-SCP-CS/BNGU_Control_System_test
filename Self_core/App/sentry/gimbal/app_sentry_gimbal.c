@@ -38,6 +38,15 @@
 #include <string.h>
 
 volatile app_sentry_gimbal_debug_t app_sentry_gimbal_debug;
+volatile app_sentry_gimbal_friction_tune_t g_sentry_friction_tune = {
+    .ff_gain = SENTRY_FRICTION_FF_GAIN,
+    .ff_limit = SENTRY_FRICTION_FF_LIMIT,
+    .fire_load_ff = SENTRY_FRICTION_FIRE_LOAD_FF,
+    .impact_drop_threshold = SENTRY_FRICTION_IMPACT_DROP_THRESHOLD,
+    .impact_gain = SENTRY_FRICTION_IMPACT_GAIN,
+    .impact_limit = SENTRY_FRICTION_IMPACT_LIMIT,
+    .impact_decay = SENTRY_FRICTION_IMPACT_DECAY,
+};
 
 static app_sentry_velocity_ramp_t s_remote_chassis_ramp;
 static app_sentry_gimbal_motor_state_t s_motor_state;
@@ -75,6 +84,35 @@ static lib_pid_t s_pid_pitch;
 static lib_pid_t s_pid_disc;
 static lib_pid_t s_pid_fric_l;
 static lib_pid_t s_pid_fric_r;
+
+/* 仅供 VOFA 读取。1 kHz 的事件取按位或，避免 200 Hz 抽样漏掉短暂复位。 */
+enum {
+    PITCH_DIAG_RESET = 1U,
+    PITCH_DIAG_SOFT_LIMIT = 2U,
+    PITCH_DIAG_RX_TIMEOUT = 4U,
+    PITCH_DIAG_I_LIMIT = 8U,
+    PITCH_DIAG_TARGET_CLAMP = 16U,
+    PITCH_DIAG_SKIPPED = 32U,
+    PITCH_DIAG_TX_FAILED = 64U
+};
+static struct {
+    float integral;
+    uint32_t events;
+    uint32_t max_age_ms;
+} s_pitch_vofa;
+
+static void pitch_pid_reset(void)
+{
+    s_pitch_vofa.events |= PITCH_DIAG_RESET;
+    lib_pid_reset(&s_pid_pitch);
+}
+
+typedef struct {
+    float previous_speed; // 上周期摩擦轮转速绝对值，rad/s。
+    float boost;          // 当前掉速冲击补偿电流。
+} app_sentry_gimbal_friction_impact_t;
+
+static app_sentry_gimbal_friction_impact_t s_friction_impact[2];
 #if SENTRY_YAW_ID_ENABLE
 #include "identification/app_sentry_yaw_experiment.h"
 static const yaw_experiment_context_t s_yaw_experiment_context={
@@ -265,6 +303,7 @@ void app_gimbal_ahrs_update(float dt)
 
 void app_sentry_gimbal_ctrl_1khz(void)
 {
+    s_pitch_vofa.integral = 0.0f;
 #if SENTRY_UART1_TX_TEST_ENABLE
     yaw_experiment_uart_test_1khz();
 #endif
@@ -274,11 +313,14 @@ void app_sentry_gimbal_ctrl_1khz(void)
     };
     uint8_t feedback_is_ready = 1U;
     uint32_t now;
+    uint32_t pitch_age;
     uint32_t irq_state = __get_PRIMASK();
 
     __disable_irq();
     memcpy(s_motor_state.feedback, s_motor_state.rx, sizeof(s_motor_state.feedback));
     now = bsp_tim_get_tick_ms();
+    pitch_age = (s_motor_state.rx_valid_mask & (1U << MOTOR_PITCH))
+        ? now - s_motor_state.rx_tick_ms[MOTOR_PITCH] : 255U;
     for (uint8_t i = 0U; i < GIMBAL_AXIS_COUNT; ++i) {
         if ((s_motor_state.rx_valid_mask & (1U << i)) == 0U
             || (uint32_t)(now - s_motor_state.rx_tick_ms[i])
@@ -289,6 +331,12 @@ void app_sentry_gimbal_ctrl_1khz(void)
     }
     __set_PRIMASK(irq_state);
 
+    if (pitch_age > s_pitch_vofa.max_age_ms) {
+        s_pitch_vofa.max_age_ms = pitch_age > 255U ? 255U : pitch_age;
+    }
+    if (pitch_age >= SENTRY_GIMBAL_FEEDBACK_TIMEOUT_MS) {
+        s_pitch_vofa.events |= PITCH_DIAG_RX_TIMEOUT;
+    }
     (void)app_gimbal_comm_dbus_rx(&input);
     /* 首帧尚未到达的全零结构体也是有限数，不能据此使能闭环。 */
     if (!feedback_is_ready || !s_sampling.instance
@@ -337,6 +385,7 @@ void app_sentry_gimbal_ctrl_1khz(void)
         return;
     }
     if (!s_startup.is_ready) {
+        s_pitch_vofa.events |= PITCH_DIAG_SKIPPED;
         if (!s_startup.is_settling) {
             s_startup.is_settling = 1U;
             s_startup.ready_tick_ms = now;
@@ -350,7 +399,7 @@ void app_sentry_gimbal_ctrl_1khz(void)
         s_command_state.yaw_tar_angle = s_pose.euler.yaw;
         s_command_state.pitch_tar_angle = s_pose.euler.pitch;
         yaw_control_reset();
-        lib_pid_reset(&s_pid_pitch);
+        pitch_pid_reset();
         s_startup.is_ready = 1U;
         /* 与急停恢复相同：先对齐真实姿态，下个周期再接收命令并输出。 */
         gimbal_can2_tx();
@@ -470,16 +519,20 @@ static void pid_init_all(void)
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
     lib_pid_init(&s_pid_yaw_small, 32000.0f, 2100.0f, 2100.0f, 0.0f, 0.0f,
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
-    lib_pid_init(&s_pid_pitch, 35000.0f, 1000.0f, 800.0f, 5000.0f, 0.0f,
-                 5000.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
+    lib_pid_init(&s_pid_pitch, 35000.0f, 6000.0f, 800.0f, 5000.0f, 0.0f,
+                 5000.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 3000.0f);
     //kp26000.0f ki1000.0f kd900.0f kff_g3800.0f max_ff_g5000.0f
     /* 拨弹轮前馈增益为 1，电流指令限幅为 ±3000。 */
     lib_pid_init(&s_pid_disc, 85.0f, 150.0f, 0.0f, 1.0f, 0.0f,
                  3000.0f, 0.0f, DRV_MOTOR_M2006_CURRENT_MIN, DRV_MOTOR_M2006_CURRENT_MAX, 7000.0f);
-    lib_pid_init(&s_pid_fric_l, 15.0f, 1.0f, 0.0f, 0.0f, 0.0f,
-                 0.0f, 0.0f, DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, 1000.0f);
-    lib_pid_init(&s_pid_fric_r, 15.0f, 1.0f, 0.0f, 0.0f, 0.0f,
-                 0.0f, 0.0f, DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, 1000.0f);
+    lib_pid_init(&s_pid_fric_l, 15.0f, 1.0f, 0.0f,
+                 SENTRY_FRICTION_FF_GAIN, 0.0f,
+                 SENTRY_FRICTION_FF_LIMIT, 0.0f,
+                 DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, 1000.0f);
+    lib_pid_init(&s_pid_fric_r, 15.0f, 1.0f, 0.0f,
+                 SENTRY_FRICTION_FF_GAIN, 0.0f,
+                 SENTRY_FRICTION_FF_LIMIT, 0.0f,
+                 DRV_MOTOR_M3508_CURRENT_MIN, DRV_MOTOR_M3508_CURRENT_MAX, 1000.0f);
 
     lib_lpf_init(&s_sampling.yaw_rate_lpf, 25.0f);
     lib_lpf_init(&s_yaw_small_rate_lpf,25.0f);
@@ -489,6 +542,7 @@ static void pid_init_all(void)
 }
 static void launcher_reset(void)
 {
+    memset(s_friction_impact, 0, sizeof(s_friction_impact));
     s_motor_state.current[MOTOR_FRIC_L] = 0;
     s_motor_state.current[MOTOR_FRIC_R] = 0;
     s_motor_state.current[MOTOR_DISC] = 0;
@@ -499,6 +553,7 @@ static void launcher_reset(void)
 
 static void gimbal_reset(void)
 {
+    s_pitch_vofa.events |= PITCH_DIAG_SKIPPED;
     s_remote_chassis_ramp = (app_sentry_velocity_ramp_t){0};
     lib_lpf_init(&s_yaw_small_rate_lpf,25.0f);
 #if SENTRY_YAW_ID_ENABLE
@@ -524,7 +579,7 @@ static void gimbal_reset(void)
     s_command_state.can.pose_is_valid = 0U;
     s_command_state.scan.is_active = 0U;
     yaw_control_reset();
-    lib_pid_reset(&s_pid_pitch);
+    pitch_pid_reset();
     lib_lpf_init(&s_sampling.yaw_rate_lpf, 25.0f);
     lib_lpf_init(&s_motor_state.pitch_speed_lpf, 25.0f);
     launcher_reset();
@@ -554,7 +609,7 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
         s_command_state.yaw_tar_angle = s_pose.euler.yaw;
         s_command_state.pitch_tar_angle = s_pose.euler.pitch;
         yaw_control_reset();
-        lib_pid_reset(&s_pid_pitch);
+        pitch_pid_reset();
         launcher_reset();
     }
     s_chassis_state.input_source = input->source;
@@ -579,7 +634,7 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
                 s_command_state.yaw_tar_angle = s_pose.euler.yaw;
                 s_command_state.pitch_tar_angle = s_pose.euler.pitch;
                 yaw_control_reset();
-                lib_pid_reset(&s_pid_pitch);
+                pitch_pid_reset();
             }
             s_command_state.can.pose_tick_ms = bsp_tim_get_tick_ms();
             s_command_state.can.pose_is_valid = 1U;
@@ -627,7 +682,7 @@ static void gimbal_scan_update(void)
         s_command_state.scan.pitch_increasing = 0U;
         s_command_state.scan.is_active = 1U;
         yaw_control_reset();
-        lib_pid_reset(&s_pid_pitch);
+        pitch_pid_reset();
         return; /* 切入时只对齐目标，下个控制周期再推进。 */
     }
 
@@ -1095,9 +1150,19 @@ static void pitch_control(void)
         platform_pitch - SENTRY_GIMBAL_PITCH_JOINT_MIN);
 
     /* 位置环输出反向映射到电机电流；重力前馈保持原电机补偿方向。 */
+    const float gravity_cos = cosf(pitch_cur_angle);
     pitch_current = -lib_pid_pos_calc(
         &s_pid_pitch, pitch_tar_angle, pitch_cur_angle,
-        -cosf(pitch_cur_angle), 0.0f, s_motor_state.pitch_cur_speed, 0.001f);
+        -gravity_cos, 0.0f, s_motor_state.pitch_cur_speed, 0.001f);
+
+    /* 在软限位可能清空积分前读取，符号与电机电流一致。 */
+    s_pitch_vofa.integral = -s_pid_pitch.ki * s_pid_pitch.integral;
+    if (fabsf(s_pitch_vofa.integral) >= fabsf(s_pid_pitch.max_iout) - 0.001f) {
+        s_pitch_vofa.events |= PITCH_DIAG_I_LIMIT;
+    }
+    if (pitch_tar_angle != s_command_state.pitch_tar_angle) {
+        s_pitch_vofa.events |= PITCH_DIAG_TARGET_CLAMP;
+    }
 
     pitch_current = lib_clamp(
         pitch_current + s_pitch_ff.current,
@@ -1110,22 +1175,81 @@ static void pitch_control(void)
             SENTRY_GIMBAL_PITCH_JOINT_MAX - SENTRY_GIMBAL_PITCH_SOFT_ZONE,
             SENTRY_GIMBAL_PITCH_JOINT_MAX, 1.0f, 0.0f);
         s_pid_pitch.integral = 0.0f;
+        s_pitch_vofa.events |= PITCH_DIAG_SOFT_LIMIT;
     } else if (pitch_current < 0.0f
                && pitch_joint_angle < SENTRY_GIMBAL_PITCH_JOINT_MIN + SENTRY_GIMBAL_PITCH_SOFT_ZONE) {
         pitch_current *= lib_remap_clamp(pitch_joint_angle,
             SENTRY_GIMBAL_PITCH_JOINT_MIN,
             SENTRY_GIMBAL_PITCH_JOINT_MIN + SENTRY_GIMBAL_PITCH_SOFT_ZONE, 0.0f, 1.0f);
         s_pid_pitch.integral = 0.0f;
+        s_pitch_vofa.events |= PITCH_DIAG_SOFT_LIMIT;
     }
 
     s_pid_pitch.out = pitch_current;
     s_motor_state.current[MOTOR_PITCH] = (int16_t)pitch_current;
 }
 
+static float friction_tune_clamp(float value, float min, float max, float fallback)
+{
+    return isfinite(value) ? lib_clamp(value, min, max) : fallback;
+}
+
+static void friction_apply_tune(void)
+{
+    const float ff_gain = friction_tune_clamp(
+        g_sentry_friction_tune.ff_gain, 0.0f, 1000.0f, 0.0f);
+    const float ff_limit = friction_tune_clamp(
+        g_sentry_friction_tune.ff_limit,
+        0.0f, DRV_MOTOR_M3508_CURRENT_MAX, 0.0f);
+
+    s_pid_fric_l.kff_g = ff_gain;
+    s_pid_fric_r.kff_g = ff_gain;
+    s_pid_fric_l.max_ff_g = ff_limit;
+    s_pid_fric_r.max_ff_g = ff_limit;
+}
+
+static float friction_impact_compensate(uint8_t index, float target_speed,
+                                        float measured_speed)
+{
+    const float target_abs = fabsf(target_speed);
+    const float measured_abs = fabsf(measured_speed);
+    app_sentry_gimbal_friction_impact_t *state = &s_friction_impact[index];
+    const float drop = state->previous_speed - measured_abs;
+    const float drop_threshold = friction_tune_clamp(
+        g_sentry_friction_tune.impact_drop_threshold,
+        0.0f, target_abs, target_abs);
+    const float impact_gain = friction_tune_clamp(
+        g_sentry_friction_tune.impact_gain, 0.0f, 1000.0f, 0.0f);
+    const float impact_limit = friction_tune_clamp(
+        g_sentry_friction_tune.impact_limit,
+        0.0f, DRV_MOTOR_M3508_CURRENT_MAX, 0.0f);
+    const float decay = friction_tune_clamp(
+        g_sentry_friction_tune.impact_decay, 0.0f, 1.0f, 0.0f);
+
+    state->previous_speed = measured_abs;
+    state->boost *= decay;
+
+    if (measured_abs > target_abs * 0.75f
+        && measured_abs < target_abs
+        && drop > drop_threshold) {
+        const float detected_boost = lib_clamp(
+            drop * impact_gain, 0.0f, impact_limit);
+        state->boost = fmaxf(state->boost, detected_boost);
+    }
+
+    if (state->boost < 1.0f) {
+        state->boost = 0.0f;
+    }
+    return copysignf(state->boost, target_speed);
+}
+
 static void launch_control(void)
 {
+    friction_apply_tune();
+
     switch (s_command_state.data.fire) {
     case APP_SENTRY_FIRE_OFF:
+        memset(s_friction_impact, 0, sizeof(s_friction_impact));
         s_motor_state.current[MOTOR_DISC] = 0;
         lib_pid_reset(&s_pid_disc);
         s_motor_state.current[MOTOR_FRIC_L] = (int16_t)lib_pid_calc(
@@ -1142,41 +1266,87 @@ static void launch_control(void)
         break;
 
     case APP_SENTRY_FIRE_ON:
-        s_motor_state.current[MOTOR_FRIC_L] = (int16_t)lib_pid_calc(
+    {
+        const float fric_l_speed = lib_rpm_to_rad_s(
+            (float)s_motor_state.feedback[MOTOR_FRIC_L].speed);
+        const float fric_r_speed = lib_rpm_to_rad_s(
+            (float)s_motor_state.feedback[MOTOR_FRIC_R].speed);
+        float fric_l_current = lib_pid_ff_calc(
             &s_pid_fric_l, SENTRY_FRICTION_TAR_SPEED,
-            lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_L].speed), 0.005f);
-        s_motor_state.current[MOTOR_FRIC_R] = (int16_t)lib_pid_calc(
+            fric_l_speed, SENTRY_FRICTION_TAR_SPEED, 0.0f, 0.005f);
+        float fric_r_current = lib_pid_ff_calc(
             &s_pid_fric_r, -SENTRY_FRICTION_TAR_SPEED,
-            lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_R].speed), 0.005f);
+            fric_r_speed, -SENTRY_FRICTION_TAR_SPEED, 0.0f, 0.005f);
+
+        fric_l_current += friction_impact_compensate(
+            0U, SENTRY_FRICTION_TAR_SPEED, fric_l_speed);
+        fric_r_current += friction_impact_compensate(
+            1U, -SENTRY_FRICTION_TAR_SPEED, fric_r_speed);
+        const float fire_load_ff = friction_tune_clamp(
+            g_sentry_friction_tune.fire_load_ff,
+            0.0f, DRV_MOTOR_M3508_CURRENT_MAX, 0.0f);
+        fric_l_current += fire_load_ff;
+        fric_r_current -= fire_load_ff;
+        s_motor_state.current[MOTOR_FRIC_L] = (int16_t)lib_clamp(
+            fric_l_current,
+            DRV_MOTOR_M3508_CURRENT_MIN,
+            DRV_MOTOR_M3508_CURRENT_MAX);
+        s_motor_state.current[MOTOR_FRIC_R] = (int16_t)lib_clamp(
+            fric_r_current,
+            DRV_MOTOR_M3508_CURRENT_MIN,
+            DRV_MOTOR_M3508_CURRENT_MAX);
         s_motor_state.current[MOTOR_DISC] = (int16_t)lib_pid_ff_calc(
             &s_pid_disc, SENTRY_DISC_TAR_SPEED,
             lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_DISC].speed),
             3000.0f, 0.0f, 0.005f);
         break;
+    }
 
     case APP_SENTRY_FIRE_FIR:
-        s_motor_state.current[MOTOR_FRIC_L] = (int16_t)lib_pid_calc(
+        memset(s_friction_impact, 0, sizeof(s_friction_impact));
+        s_motor_state.current[MOTOR_FRIC_L] = (int16_t)lib_pid_ff_calc(
             &s_pid_fric_l, SENTRY_FRICTION_TAR_SPEED,
-            lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_L].speed), 0.005f);
-        s_motor_state.current[MOTOR_FRIC_R] = (int16_t)lib_pid_calc(
+            lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_L].speed),
+            SENTRY_FRICTION_TAR_SPEED, 0.0f, 0.005f);
+        s_motor_state.current[MOTOR_FRIC_R] = (int16_t)lib_pid_ff_calc(
             &s_pid_fric_r, -SENTRY_FRICTION_TAR_SPEED,
-            lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_R].speed), 0.005f);
+            lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_R].speed),
+            -SENTRY_FRICTION_TAR_SPEED, 0.0f, 0.005f);
         s_motor_state.current[MOTOR_DISC] = 0;
         lib_pid_reset(&s_pid_disc);
         break;
 
     case APP_SENTRY_FIRE_REVERSE:
-        s_motor_state.current[MOTOR_FRIC_L] = (int16_t)lib_pid_calc(
+    {
+        const float fric_l_speed = lib_rpm_to_rad_s(
+            (float)s_motor_state.feedback[MOTOR_FRIC_L].speed);
+        const float fric_r_speed = lib_rpm_to_rad_s(
+            (float)s_motor_state.feedback[MOTOR_FRIC_R].speed);
+        float fric_l_current = lib_pid_ff_calc(
             &s_pid_fric_l, SENTRY_FRICTION_TAR_SPEED,
-            lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_L].speed), 0.005f);
-        s_motor_state.current[MOTOR_FRIC_R] = (int16_t)lib_pid_calc(
+            fric_l_speed, SENTRY_FRICTION_TAR_SPEED, 0.0f, 0.005f);
+        float fric_r_current = lib_pid_ff_calc(
             &s_pid_fric_r, -SENTRY_FRICTION_TAR_SPEED,
-            lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_R].speed), 0.005f);
+            fric_r_speed, -SENTRY_FRICTION_TAR_SPEED, 0.0f, 0.005f);
+
+        fric_l_current += friction_impact_compensate(
+            0U, SENTRY_FRICTION_TAR_SPEED, fric_l_speed);
+        fric_r_current += friction_impact_compensate(
+            1U, -SENTRY_FRICTION_TAR_SPEED, fric_r_speed);
+        s_motor_state.current[MOTOR_FRIC_L] = (int16_t)lib_clamp(
+            fric_l_current,
+            DRV_MOTOR_M3508_CURRENT_MIN,
+            DRV_MOTOR_M3508_CURRENT_MAX);
+        s_motor_state.current[MOTOR_FRIC_R] = (int16_t)lib_clamp(
+            fric_r_current,
+            DRV_MOTOR_M3508_CURRENT_MIN,
+            DRV_MOTOR_M3508_CURRENT_MAX);
         s_motor_state.current[MOTOR_DISC] = (int16_t)lib_pid_ff_calc(
             &s_pid_disc, -SENTRY_DISC_TAR_SPEED,
             lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_DISC].speed),
             -3000.0f, 0.0f, 0.005f);
         break;
+    }
 
     }
 }
@@ -1322,23 +1492,26 @@ static void gimbal_vofa_send(void)
         SENTRY_GIMBAL_L_YAW_DIR*s_motor_state.current[MOTOR_YAW_L],
         SENTRY_GIMBAL_S_YAW_DIR*s_motor_state.current[MOTOR_YAW_S],(float)status};
 #else
-    /* 按调试需求选择 data[] 的数据，未使用通道保持为 0。
-     * 当前 I0~I4 为 pitch 目标角、实际角、角度误差、平台倾角和关节角，deg；
-     * I5 为 pitch 目标角速度，deg/s；I6/I7 为 pitch 命令/反馈电流；
-     * I8 为 pitch 关节速度，rad/s。 */
+    /* VOFA+ JustFloat，200 Hz。角度用度，角速度用度/秒。 */
+    const float pitch = s_pose.euler.pitch;
     float data[DRV_VOFA_CHANNEL_COUNT] = {0};
-    const float pitch_target = s_command_state.pitch_tar_angle;
-    const float pitch_current = s_pose.euler.pitch;
-    const float pitch_joint = pitch_encoder_angle();
-    data[0] = lib_rad_to_deg(pitch_target);
-    data[1] = lib_rad_to_deg(pitch_current);
-    data[2] = lib_rad_to_deg(pitch_target - pitch_current);
-    data[3] = lib_rad_to_deg(pitch_current + pitch_joint);
-    data[4] = lib_rad_to_deg(pitch_joint);
-    data[5] = lib_rad_to_deg(s_command_state.data.pitch_tar_speed);
-    data[6] = (float)s_motor_state.current[MOTOR_PITCH];
+    data[0] = lib_rad_to_deg(s_command_state.pitch_tar_angle); // 关节限幅前的目标
+    data[1] = lib_rad_to_deg(pitch);                           // 对地反馈
+    data[2] = lib_rad_to_deg(s_pid_pitch.err);                 // PID 实际使用的目标减反馈
+    data[3] = s_pitch_vofa.integral;                           // 积分电流分量
+    data[4] = (float)s_motor_state.feedback[MOTOR_PITCH].angle; // 编码器原始计数
+    /* 低 8 位为最大反馈年龄(ms)，高位为事件掩码。整数可由 float 精确表示。 */
+    data[5] = (float)(s_pitch_vofa.events * 256U + s_pitch_vofa.max_age_ms);
+    data[6] = (float)s_motor_state.current[MOTOR_PITCH];        // 最终电流指令
     data[7] = (float)s_motor_state.feedback[MOTOR_PITCH].current;
-    data[8] = s_motor_state.pitch_cur_speed;
+    data[8] = lib_rad_to_deg(s_motor_state.pitch_cur_speed);   // 滤波后的关节速度
+    if (drv_vofa_port_send(data) == DRV_VOFA_OK) {
+        s_pitch_vofa.events = 0U;
+        s_pitch_vofa.max_age_ms = 0U;
+    } else {
+        s_pitch_vofa.events |= PITCH_DIAG_TX_FAILED;
+    }
+    return;
 #endif
 #if !SENTRY_YAW_CONTROL_REVIEW_LOG_ENABLE
     (void)drv_vofa_port_send(data);
