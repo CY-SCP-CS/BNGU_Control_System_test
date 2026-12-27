@@ -12,7 +12,8 @@
 | 如何从寄存器到类驱动 | [stm32f4xx_hal_pcd.c](../../Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_pcd.c)、[usbd_conf.c](../../USB_DEVICE/Target/usbd_conf.c) | `HAL_PCD_IRQHandler`、`HAL_PCD_DataOutStageCallback` |
 | 怎样把 ST 的 CDC 接到项目 | [usbd_cdc_if.c](../../USB_DEVICE/App/usbd_cdc_if.c) | `USBD_Interface_fops_FS`、`CDC_Receive_FS`、`CDC_TransmitCplt_FS` |
 | 如何保存数据、控制发送节奏 | [bsp_usb_cdc.c](../../Self_core/Bsp/bsp_usb_cdc.c) | `queue_push`、`arm_rx`、`bsp_usb_cdc_process` |
-| 业务代码该用什么 | [bsp_usb_cdc.h](../../Self_core/Bsp/bsp_usb_cdc.h) | `read`、`write`、`ready`、`get_status` |
+| 业务代码该用什么 | [bsp_usb_cdc.h](../../Self_core/Bsp/bsp_usb_cdc.h) | `read`、`write`、`write_some`、`get_status` |
+| 怎样处理接收一半就重连 | [app_usb_echo.c](../../Self_core/App/common/diagnostic/app_usb_echo.c) | `session_id`、`read_session`、`write_session` |
 
 ST 把 USB 协议栈、设备类、用户接口和芯片底层分开放置。换一个设备类时通常能复用 PCD 和协议栈核心。换一个芯片时要先核对时钟、引脚、PHY、FIFO 和中断。整体分层可对照 [ST UM1734](https://www.st.com/resource/en/user_manual/um1734-stm32cube-usb-device-library-stmicroelectronics.pdf#page=9)。
 
@@ -40,7 +41,9 @@ Default   ───→  Addressed         ───→  Configured  ───→
                                             └─ 从已配置态恢复 ─┘
 ```
 
-主机的 `SET_CONFIGURATION(1)` 触发 CDC 类初始化。类驱动打开端点，再调用 `CDC_Init_FS()`。这里重置软件队列，把 `UserRxBufferFS` 和 `UserTxBufferFS` 的地址交给类驱动。**第一次 OUT 接收由 ST 类在 Init 回调返回后挂好**。以后每次 OUT 完成，才由本工程决定何时再次开放。
+主机的 `SET_CONFIGURATION(1)` 触发 CDC 类初始化。类驱动打开端点，再调用 `CDC_Init_FS()`。适配代码把 `UserRxBufferFS` 和 `UserTxBufferFS` 的地址交给类驱动，再用 `bsp_usb_cdc_attach()` 绑定一张常驻的端口表，清空队列，开始新的会话。**第一次 OUT 接收由 ST 类在 Init 回调返回后挂好**。以后每次 OUT 完成，才由本工程决定何时再次开放。
+
+有两张容易混淆的函数表。`USBD_Interface_fops_FS` 让 ST 通知我们“收到了包”或“整笔已发完”。[`bsp_usb_cdc_port_t`](../../Self_core/Bsp/bsp_usb_cdc_if.h) 让 BSP 向适配层询问配置状态、重新开放接收、借用发送缓冲区和提交发送。后者的函数在 [usbd_cdc_if.c](../../USB_DEVICE/App/usbd_cdc_if.c) 实现。这样 BSP 源码无需引用生成文件中的全局变量，测试也能用另一张表模拟设备。
 
 `bsp_usb_cdc_ready()` 要求设备状态为 `USBD_STATE_CONFIGURED`，并且类数据存在。它不检查主机应用是否打开端口。系统加载了驱动、端口被程序打开、业务协议已握手，是不同的进度。
 
@@ -73,9 +76,9 @@ USBD_CDC_DataOut                                 取得实际长度 5
   ↓
 CDC_Receive_FS → bsp_usb_cdc_rx_complete         将 5 个字节复制进 RX
   ↓
-arm_rx → USBD_CDC_ReceivePacket                  有完整一包的空间才继续接收
+arm_rx → cdc_fs_arm_rx → USBD_CDC_ReceivePacket 有完整一包的空间才继续接收
   ↓
-主循环里的 read 或 echo_step                    消费数据，做业务处理
+主循环里的 read 或 app_usb_echo_process          消费数据，做业务处理
 ```
 
 ### 3.1 为什么回调里要复制
@@ -115,7 +118,7 @@ write → TX 队列   ──→   查看是否空闲
                                                        清零在途长度
 ```
 
-`bsp_usb_cdc_write()` 成功说明驱动接管了一份副本，调用者的局部数组可以立即复用。`process()` 查看队列、`s_in_flight` 和 ST 的 `TxState`。三者分别回答有多少数据、驱动是否已经提交、类驱动是否还忙。空闲时从队头复制最多 256 字节到静态发送缓冲区，再调用 `USBD_CDC_SetTxBuffer()` 和 `USBD_CDC_TransmitPacket()`。
+`bsp_usb_cdc_write()` 成功说明驱动接管了一份副本，调用者的局部数组可以立即复用。`process()` 查看队列和 `s_in_flight`，通过 `cdc_fs_tx_buffer()` 请适配层检查 ST 的 `TxState`。只有类驱动空闲时才取得可写的缓冲区。BSP 从队头复制最多 256 字节，`cdc_fs_start_tx()` 再调用 `USBD_CDC_SetTxBuffer()` 和 `USBD_CDC_TransmitPacket()`。适配层报告提交失败时，队头不动，下一轮可以重试。
 
 为什么还要一块静态缓冲区？ST 发送接口保留指针，返回时硬件可能还没有取完数据。这里用固定数组保持内容稳定，也把跨越环形队列末端的数据拼成一段。F4 的非 DMA FIFO 以 32 位访问，发送缓冲区长度取 4 的整数倍，尾部不足一字时仍有可读空间。线上只发送指定的有效长度。
 
@@ -147,7 +150,7 @@ write → TX 队列   ──→   查看是否空闲
 本实现采用单主循环加一条 USB 中断的约定。主循环更新共享状态时，`usb_lock()` 记录并关闭 OTG_FS 这一条 IRQ，配合 `__DMB()` 保证内存访问顺序。`usb_unlock()` 仅在原来开启时恢复它。TIM14、CAN 等中断仍可运行。等待主机、格式化输出、业务计算都不应放在这个区间。
 
 - 读取快照和提交发送都在保护区完成。`process` 开头的快速检查只用于跳过空闲轮次，进入保护区后再确认真实状态。
-- 回显用 `bsp_usb_cdc_echo_step()` 在同一个保护区内查看两端空间、复制、消费。TX 没有空间时，RX 字节留在原处。避免在读和写之间遇到总线复位，把上一会话的数据发给下一位主机。
+- [回显应用](../../Self_core/App/common/diagnostic/app_usb_echo.c)先查 `tx_free`，每轮读出至多 64 字节。TX 满时数据留在 RX。已读出但恰逢挂起时，应用暂存这一小段。恢复后重试，换会话就丢弃。每次读写都在各自的保护区中再次核对会话号。
 - 公共接口检查 `__get_IPSR()`，拒绝中断调用。需要输出 1 kHz 采样时，中断只负责生成快照或写入专用队列，主循环以可承受的频率发送。
 - 移植到 RTOS 后，多个任务仍可能相互抢占。应由一个 USB 服务任务独占这些接口，其他任务传递消息，或者重新设计任务之间的同步。
 
@@ -171,9 +174,12 @@ write → TX 队列   ──→   查看是否空闲
 | 接口 | 返回值或约定 |
 | --- | --- |
 | `bsp_usb_cdc_ready()` | 当前是否有可读写的配置，状态可能在下一条语句之前改变 |
-| `bsp_usb_cdc_get_status()` | 一份一致的快照，含 `ready`、`rx_available`、`tx_pending`、DTR、RTS 和线编码 |
+| `bsp_usb_cdc_get_status()` | 同一时刻的会话号、收发队列、在途、暂停状态、DTR、RTS 和线编码 |
 | `bsp_usb_cdc_read(dst, capacity)` | 读走最多 capacity 字节，返回实际数目，不附加字符串终止符。离线、空队列、无效参数和中断调用返回 0 |
 | `bsp_usb_cdc_write(src, len)` | 一次 1～1024 字节，全写入或完全不写入，返回下面四种结果 |
+| `bsp_usb_cdc_write_some(src, len)` | 可给出大于 1024 的剩余长度，返回本次接受的前缀字节数。下次从未写入的位置继续 |
+| `bsp_usb_cdc_read_session(id, dst, capacity)` | 仅从给定的非零会话读取。会话已换或为 0 时返回 0，保留新数据 |
+| `bsp_usb_cdc_write_session(id, src, len)` | 整段写入指定会话。会话失效时返回 `BSP_USB_CDC_STALE`，传入 0 返回 `INVALID` |
 | `bsp_usb_cdc_process()` | 主循环每轮运行一次。必要时开放接收，最多发起一笔新发送 |
 
 | `write` 返回值 | 本次写进去了多少 | 接下来 |
@@ -183,7 +189,7 @@ write → TX 队列   ──→   查看是否空闲
 | `BSP_USB_CDC_OFFLINE` | 0 | 检查会话状态，避免重连后发送过期内容 |
 | `BSP_USB_CDC_INVALID` | 0 | 查空指针、0 长度、超过 1024 或中断上下文 |
 
-兼容入口 `CDC_Transmit_FS()` 也接入同一队列，结果会映射成 `USBD_OK/BUSY/FAIL`。应用不应绕过队列直接设置 ST 类缓冲区，否则两条路径会争用在途指针。
+兼容入口 `CDC_Transmit_FS()` 也接入同一队列，结果会映射成 `USBD_OK/BUSY/FAIL`。应用不应绕过队列直接设置 ST 类缓冲区，否则两条路径会争用在途指针。长日志、VOFA+ 和跨轮传输可直接看[第 5 章](05-integration.md)。
 
 ### 6.1 最小发送练习
 
@@ -206,9 +212,10 @@ static bsp_usb_cdc_result_t send_sample(uint16_t sample)
 这是一个**可选练习**，交付的 Echo 固件仍然逐字节原样返回。先完成[第 4 章](04-lab.md)的原始回显实验，再在自己的练习副本中操作。
 
 1. 在 `main.c` 的 `USER CODE BEGIN 0` 与对应的 END 之间放下面的函数。工程已经包含 `bsp_usb_cdc.h`。
-2. 只把 `#if BNGU_USB_CDC_ECHO` 下的 `bsp_usb_cdc_echo_step();` 换成 `usb_lesson_poll();`。保留后面的 `bsp_usb_cdc_process();`，继续使用独立实验构建目录。
+2. 只把 `#if BNGU_USB_CDC_ECHO` 下的 `app_usb_echo_process();` 换成 `usb_lesson_poll();`。保留后面的 `bsp_usb_cdc_process();`，继续使用独立实验构建目录。
 3. 发送 `PING` 加 LF，预期 `PONG` 加 LF。关掉串口助手的本地回显，发送换行选择 LF。练习使用精确匹配，`PING\r\n` 会被忽略。
 
+<!-- usb-host-example -->
 ```c
 #if BNGU_USB_CDC_ECHO
 static void usb_lesson_poll(void)
@@ -216,21 +223,28 @@ static void usb_lesson_poll(void)
     static const uint8_t question[] = "PING";
     static const uint8_t answer[] = "PONG\n";
     static size_t matched;
-    static bool discard, reply_due;
+    static bool discard;
+    static bool reply_due;
+    static uint32_t session_id;
 
-    if (!bsp_usb_cdc_ready()) {
+    bsp_usb_cdc_status_t s = bsp_usb_cdc_get_status();
+    if (s.session_id != session_id) {
+        session_id = s.session_id;
         matched = 0;
-        discard = reply_due = false;
+        discard = false;
+        reply_due = false;
+    }
+    if (!s.ready) {
         return;
     }
     if (reply_due) {
-        bsp_usb_cdc_result_t r = bsp_usb_cdc_write(answer, sizeof answer - 1U);
-        reply_due = (r == BSP_USB_CDC_BUSY);
+        bsp_usb_cdc_result_t r = bsp_usb_cdc_write_session(session_id, answer, sizeof answer - 1U);
+        reply_due = (r == BSP_USB_CDC_BUSY || r == BSP_USB_CDC_OFFLINE);
         return;
     }
 
     uint8_t ch;
-    if (bsp_usb_cdc_read(&ch, 1) != 1U) {
+    if (bsp_usb_cdc_read_session(session_id, &ch, 1) != 1U) {
         return;
     }
     if (ch == '\n') {
@@ -250,7 +264,7 @@ static void usb_lesson_poll(void)
 
 这个练习每轮只取 1 个字节，故意把分包问题放大。`matched` 跨越循环保留匹配进度，遇到错误就忽略到下个换行，所以 `XPING\n` 和超长行都不会得到回答。`reply_due` 表示已经识别出一行。发送队列忙时保留待答状态，下轮重试。`sizeof answer - 1U` 去掉 C 字符串末尾的零，同时保留 LF。
 
-试着先发 `PI`，过一秒再发 `NG\nPING\n`。预期得到两行 `PONG`。再发 `PINGS\nPING\n`，只应收到一行。这个练习只在观察到离线时清除半行状态，不能防止两次轮询之间恰好完成快速重连。需要跨重连隔离的业务应额外传递会话标识，或由协议要求重新握手。练习结束后换回 `bsp_usb_cdc_echo_step()` 并重新编译，才能再跑逐字节回显脚本。
+试着先发 `PI`，过一秒再发 `NG\nPING\n`。预期得到两行 `PONG`。再发 `PINGS\nPING\n`，只应收到一行。最后先发 `PI`，让设备重新枚举后只发 `NG\n`，此时没有回复。即便主循环错过了离线的那一刻，新的 `session_id` 仍能使半行作废。单纯关闭再打开电脑串口可能沿用同一配置，要求按应用连接隔离时还应做业务握手。练习结束后换回 `app_usb_echo_process()` 并重新编译，才能再跑逐字节回显脚本。
 
 ## 7. 下次从零写驱动的顺序
 

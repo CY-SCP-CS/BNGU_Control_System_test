@@ -16,4 +16,10 @@ extern bool host_irq_enabled;
 #define __get_IPSR() (host_ipsr)
 #define NVIC_GetEnableIRQ(n) (assert((n) == OTG_FS_IRQn), host_irq_enabled)
 #define NVIC_DisableIRQ(n) (assert((n) == OTG_FS_IRQn), host_irq_enabled = false)
+#ifdef USB_TEST_IRQ_HOOK
+/* BSP 独立测试可以在恢复 IRQ 的瞬间插入挂起或重连事件。 */
+void host_irq_unlocked(void);
+#define NVIC_EnableIRQ(n) (assert((n) == OTG_FS_IRQn), host_irq_enabled = true, host_irq_unlocked())
+#else
 #define NVIC_EnableIRQ(n) (assert((n) == OTG_FS_IRQn), host_irq_enabled = true)
+#endif

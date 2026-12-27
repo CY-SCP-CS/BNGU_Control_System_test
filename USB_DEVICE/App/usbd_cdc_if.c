@@ -62,6 +62,11 @@
   */
 
 /* USER CODE BEGIN PRIVATE_DEFINES */
+/* F4 非 DMA FIFO 按 32 位读写。尾包不足一字时，最后一次访问也须在数组内。 */
+_Static_assert(APP_RX_DATA_SIZE >= CDC_DATA_FS_OUT_PACKET_SIZE, "CDC RX buffer must fit a packet");
+_Static_assert(BSP_USB_CDC_QUEUE_SIZE >= CDC_DATA_FS_OUT_PACKET_SIZE, "CDC RX queue must fit a packet");
+_Static_assert(APP_TX_DATA_SIZE > 0U && APP_TX_DATA_SIZE <= UINT16_MAX && APP_TX_DATA_SIZE % 4U == 0U,
+               "CDC TX buffer must contain whole words");
 /* USER CODE END PRIVATE_DEFINES */
 
 /**
@@ -128,7 +133,10 @@ static int8_t CDC_Receive_FS(uint8_t* pbuf, uint32_t *Len);
 static int8_t CDC_TransmitCplt_FS(uint8_t *pbuf, uint32_t *Len, uint8_t epnum);
 
 /* USER CODE BEGIN PRIVATE_FUNCTIONS_DECLARATION */
-
+static bool cdc_fs_configured(void);
+static bool cdc_fs_arm_rx(void);
+static uint8_t *cdc_fs_tx_buffer(void);
+static bool cdc_fs_start_tx(uint16_t len);
 /* USER CODE END PRIVATE_FUNCTIONS_DECLARATION */
 
 /**
@@ -152,11 +160,22 @@ USBD_CDC_ItfTypeDef USBD_Interface_fops_FS =
 static int8_t CDC_Init_FS(void)
 {
   /* USER CODE BEGIN 3 */
-  bsp_usb_cdc_reset();
-  /* Set Application Buffers */
-  USBD_CDC_SetTxBuffer(&hUsbDeviceFS, UserTxBufferFS, 0);
-  USBD_CDC_SetRxBuffer(&hUsbDeviceFS, UserRxBufferFS);
-  return (USBD_OK);
+  static const bsp_usb_cdc_port_t port = {
+    .rx_packet_size = CDC_DATA_FS_OUT_PACKET_SIZE,
+    .tx_capacity = sizeof(UserTxBufferFS),
+    .configured = cdc_fs_configured,
+    .arm_rx = cdc_fs_arm_rx,
+    .tx_buffer = cdc_fs_tx_buffer,
+    .start_tx = cdc_fs_start_tx,
+  };
+
+  /* ST 在 Init 返回后挂接首个 OUT。此处只登记静态缓冲区和当前会话。 */
+  if (USBD_CDC_SetTxBuffer(&hUsbDeviceFS, UserTxBufferFS, 0U) != USBD_OK ||
+      USBD_CDC_SetRxBuffer(&hUsbDeviceFS, UserRxBufferFS) != USBD_OK) {
+    bsp_usb_cdc_detach();
+    return USBD_FAIL;
+  }
+  return bsp_usb_cdc_attach(&port) ? USBD_OK : USBD_FAIL;
   /* USER CODE END 3 */
 }
 
@@ -167,8 +186,8 @@ static int8_t CDC_Init_FS(void)
 static int8_t CDC_DeInit_FS(void)
 {
   /* USER CODE BEGIN 4 */
-  bsp_usb_cdc_reset();
-  return (USBD_OK);
+  bsp_usb_cdc_detach();
+  return USBD_OK;
   /* USER CODE END 4 */
 }
 
@@ -182,76 +201,32 @@ static int8_t CDC_DeInit_FS(void)
 static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
 {
   /* USER CODE BEGIN 5 */
-  switch(cmd)
-  {
-    case CDC_SEND_ENCAPSULATED_COMMAND:
-
-    break;
-
-    case CDC_GET_ENCAPSULATED_RESPONSE:
-
-    break;
-
-    case CDC_SET_COMM_FEATURE:
-
-    break;
-
-    case CDC_GET_COMM_FEATURE:
-
-    break;
-
-    case CDC_CLEAR_COMM_FEATURE:
-
-    break;
-
-  /*******************************************************************************/
-  /* Line Coding Structure                                                       */
-  /*-----------------------------------------------------------------------------*/
-  /* Offset | Field       | Size | Value  | Description                          */
-  /* 0      | dwDTERate   |   4  | Number |Data terminal rate, in bits per second*/
-  /* 4      | bCharFormat |   1  | Number | Stop bits                            */
-  /*                                        0 - 1 Stop bit                       */
-  /*                                        1 - 1.5 Stop bits                    */
-  /*                                        2 - 2 Stop bits                      */
-  /* 5      | bParityType |  1   | Number | Parity                               */
-  /*                                        0 - None                             */
-  /*                                        1 - Odd                              */
-  /*                                        2 - Even                             */
-  /*                                        3 - Mark                             */
-  /*                                        4 - Space                            */
-  /* 6      | bDataBits  |   1   | Number Data bits (5, 6, 7, 8 or 16).          */
-  /*******************************************************************************/
+  switch (cmd) {
     case CDC_SET_LINE_CODING:
-      if (pbuf == NULL || length != 7U) {
-        return USBD_FAIL;
-      }
-      bsp_usb_cdc_set_line_coding(pbuf);
-    break;
-
     case CDC_GET_LINE_CODING:
-      if (pbuf == NULL || length != 7U) {
+      if (pbuf == NULL || length != BSP_USB_CDC_LINE_CODING_SIZE) {
         return USBD_FAIL;
       }
-      bsp_usb_cdc_get_line_coding(pbuf);
-    break;
+      if (cmd == CDC_SET_LINE_CODING) {
+        bsp_usb_cdc_set_line_coding(pbuf);
+      } else {
+        bsp_usb_cdc_get_line_coding(pbuf);
+      }
+      break;
 
     case CDC_SET_CONTROL_LINE_STATE:
-      /* With no data phase ST passes the setup request, not a data buffer. */
+      /* 无数据阶段时，ST 传入 SETUP 请求结构体，DTR 和 RTS 在 wValue 中。 */
       if (pbuf == NULL || length != 0U) {
         return USBD_FAIL;
       }
       bsp_usb_cdc_set_control_lines(((const USBD_SetupReqTypedef *)pbuf)->wValue);
-    break;
+      break;
 
-    case CDC_SEND_BREAK:
-
-    break;
-
-  default:
-    break;
+    default:
+      /* 本板没有物理串口桥，保留模板对其他类请求的默认行为。 */
+      break;
   }
-
-  return (USBD_OK);
+  return USBD_OK;
   /* USER CODE END 5 */
 }
 
@@ -296,7 +271,7 @@ uint8_t CDC_Transmit_FS(uint8_t* Buf, uint16_t Len)
 {
   uint8_t result = USBD_OK;
   /* USER CODE BEGIN 7 */
-  /* Keep Cube's public entry on the same queue and buffer lifetime contract. */
+  /* 兼容 Cube 的发送入口，和 BSP 共用同一队列。USBD_OK 仅表示整段已复制。 */
   switch (bsp_usb_cdc_write(Buf, Len)) {
     case BSP_USB_CDC_OK:
       break;
@@ -327,9 +302,9 @@ static int8_t CDC_TransmitCplt_FS(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
 {
   uint8_t result = USBD_OK;
   /* USER CODE BEGIN 13 */
-  UNUSED(Buf);
   UNUSED(Len);
-  if ((epnum & 0x7FU) == (CDC_IN_EP & 0x7FU)) {
+  /* 数据端点和通知端点分开处理。ST 在必要的 ZLP 完成后才回调。 */
+  if ((epnum & 0x7FU) == (CDC_IN_EP & 0x7FU) && Buf == UserTxBufferFS) {
     bsp_usb_cdc_tx_complete();
   }
   /* USER CODE END 13 */
@@ -337,7 +312,29 @@ static int8_t CDC_TransmitCplt_FS(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
 }
 
 /* USER CODE BEGIN PRIVATE_FUNCTIONS_IMPLEMENTATION */
+/* 所有设备句柄、CDC 类内部状态和 CubeMX 缓冲区的访问都留在适配层。 */
+static bool cdc_fs_configured(void)
+{
+  return hUsbDeviceFS.dev_state == USBD_STATE_CONFIGURED && hUsbDeviceFS.pClassData != NULL;
+}
 
+static bool cdc_fs_arm_rx(void)
+{
+  return USBD_CDC_ReceivePacket(&hUsbDeviceFS) == USBD_OK;
+}
+
+static uint8_t *cdc_fs_tx_buffer(void)
+{
+  const USBD_CDC_HandleTypeDef *cdc = (const USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
+  /* 必须在复制前检查 TxState，防止改写硬件正在读取的内容。 */
+  return cdc != NULL && cdc->TxState == 0U ? UserTxBufferFS : NULL;
+}
+
+static bool cdc_fs_start_tx(uint16_t len)
+{
+  return USBD_CDC_SetTxBuffer(&hUsbDeviceFS, UserTxBufferFS, len) == USBD_OK &&
+         USBD_CDC_TransmitPacket(&hUsbDeviceFS) == USBD_OK;
+}
 /* USER CODE END PRIVATE_FUNCTIONS_IMPLEMENTATION */
 
 /**

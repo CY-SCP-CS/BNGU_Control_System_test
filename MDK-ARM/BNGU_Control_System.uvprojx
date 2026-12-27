@@ -1166,6 +1166,11 @@
               <FileType>1</FileType>
               <FilePath>..\Self_core\App\common\diagnostic\app_diagnostic.c</FilePath>
             </File>
+            <File>
+              <FileName>app_usb_echo.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\common\diagnostic\app_usb_echo.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -2401,6 +2406,11 @@
               <FileName>app_diagnostic.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Self_core\App\common\diagnostic\app_diagnostic.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_usb_echo.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\common\diagnostic\app_usb_echo.c</FilePath>
             </File>
           </Files>
         </Group>
@@ -3689,6 +3699,11 @@
               <FileType>1</FileType>
               <FilePath>..\Self_core\App\common\diagnostic\app_diagnostic.c</FilePath>
             </File>
+            <File>
+              <FileName>app_usb_echo.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\common\diagnostic\app_usb_echo.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -4906,6 +4921,11 @@
               <FileName>app_diagnostic.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Self_core\App\common\diagnostic\app_diagnostic.c</FilePath>
+            </File>
+            <File>
+              <FileName>app_usb_echo.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\common\diagnostic\app_usb_echo.c</FilePath>
             </File>
           </Files>
         </Group>

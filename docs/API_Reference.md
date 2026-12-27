@@ -320,7 +320,7 @@ float lib_pid_2dof_calc(lib_pid_t *pid, float target, float measure, float dt);
 | --- | --- |
 | `bsp_can.h` | `bsp_can_start(hcan, filter_bank, slave_filter_bank)`、`bsp_can_tx(hcan, std_id, data[8])`、`bsp_can_rx_reg(hcan, std_id, callback)`、`bsp_can_rx_irq_handler(hcan)` |
 | `bsp_uart.h` | `bsp_uart_tx(huart, data, len)`、`bsp_uart_rx_dma(huart, data, len)`、`bsp_uart_reg_tx_cplt_callback(huart, callback)`、`bsp_uart_reg_rx_idle_callback(huart, callback)`、`bsp_uart_irq_handler(huart)` |
-| [`bsp_usb_cdc.h`](../Self_core/Bsp/bsp_usb_cdc.h) | `bsp_usb_cdc_ready()`、`bsp_usb_cdc_get_status()`、`bsp_usb_cdc_read(dst, capacity)`、`bsp_usb_cdc_write(src, len)`、`bsp_usb_cdc_process()` |
+| [`bsp_usb_cdc.h`](../Self_core/Bsp/bsp_usb_cdc.h) | `bsp_usb_cdc_ready()`、`bsp_usb_cdc_get_status()`、`bsp_usb_cdc_read()`、`bsp_usb_cdc_write()`、`bsp_usb_cdc_write_some()`、`bsp_usb_cdc_read_session()`、`bsp_usb_cdc_write_session()`、`bsp_usb_cdc_process()` |
 | `bsp_tim.h` | `bsp_tim_pwm_start/stop(htim, channel)`、`bsp_tim_pwm_set_freq(htim, channel, freq_hz)`、`bsp_tim_pwm_set_compare(htim, channel, compare)`、`bsp_tim_reg_callback(htim, callback)`、`bsp_tim_get_tick_ms()`、`bsp_tim_delay_ms(ms)` |
 | `bsp_spi.h` | `bsp_spi_transceive(hspi, tx, rx, size)`、`bsp_spi_transceive_dma(hspi, tx, rx, size)`、`bsp_spi_reg_dma_callbacks(hspi, complete, error)`、`bsp_spi_abort_dma(hspi)` |
 | `bsp_i2c.h` | 同步和异步传输分别调用 `bsp_i2c_transfer(&transfer)`、`bsp_i2c_transfer_async(&transfer)`，均由 `transfer.direction` 选择 `BSP_I2C_READ` 或 `BSP_I2C_WRITE`。设备句柄、地址、寄存器、数据缓冲区、长度和超时统一放在 `bsp_i2c_transfer_t`；超时仅用于同步传输。异步状态通过注册的完成回调报告。 |
@@ -328,7 +328,13 @@ float lib_pid_2dof_calc(lib_pid_t *pid, float target, float measure, float dt);
 
 `bsp_uart_irq_handler()` 只分发 IDLE 回调，不调用 `HAL_UART_IRQHandler()`。USART1/3/6 在 IRQ 的 USER CODE 区调用 BSP，返回后由 CubeMX 生成的代码调用一次 HAL；不要在 USER CODE 区另调 HAL 或提前 `return`。
 
-J7 的 USB CDC 接口供单主循环调用。启动和 `process()` 已在 `main.c` 接入。RX、TX 各 1024 字节，读返回实际字节数。写入 1～1024 字节时整段复制，`BSP_USB_CDC_OK` 表示入队，`BUSY` 留到后续轮次重试，`OFFLINE` 表示未配置或挂起，`INVALID` 表示参数或上下文无效。总线复位或取消配置会清空队列。常规固件默认不回显，详见[驱动和应用示例](usb/03-driver.md)。
+J7 的 USB CDC 接口由单个主循环或服务任务使用。启动和 `bsp_usb_cdc_process()` 已在 `main.c` 接入。RX、TX 各 1024 字节。以下省略 `bsp_usb_cdc_` 前缀。
+
+- `read(dst, capacity)` 返回实际读出长度。`write(src, len)` 整段复制 1～1024 字节，成功表示入队。`BUSY` 等下一轮，`OFFLINE` 表示未配置或挂起，`INVALID` 表示参数或上下文无效。
+- `write_some(src, len)` 接受尽可能长的前缀，返回已复制字节数，适用于长日志。返回 0 时不推进偏移。
+- `get_status()` 可查 `tx_free`、`tx_in_flight`、`rx_paused` 和 `session_id`。挂起时保留会话，重新配置时换号并清空队列。向 `read_session(id, dst, capacity)` 和 `write_session(id, src, len)` 传入同一非零编号，可避免快速重连时读错数据或回复旧请求。会话失效时，前者返回 0，后者返回 `BSP_USB_CDC_STALE`。
+
+常规固件默认不回显。接口原理见[驱动源码讲解](usb/03-driver.md)，收发策略与可运行示例见[业务接入](usb/05-integration.md)。
 
 其他板级 API 见 `bsp_adc.h`、`bsp_flash.h`、`bsp_gpio.h`、`bsp_i2c.h`。HAL 中断应通过相应 BSP/DRV 回调入口分发，不要从应用逻辑绕过驱动直接操作 HAL 状态。
 

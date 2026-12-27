@@ -197,6 +197,8 @@ endif()
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE CURRENT_BOARD=${board} CURRENT_ROBOT=${robot})
 option(BNGU_USB_CDC_ECHO "USB CDC loopback only, without robot application or TIM14 control" OFF)
 if(BNGU_USB_CDC_ECHO)
+    target_sources(${CMAKE_PROJECT_NAME} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/Self_core/App/common/diagnostic/app_usb_echo.c)
     target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE BNGU_USB_CDC_ECHO=1)
     set_target_properties(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME BNGU_USB_CDC_Echo)
     if(CMAKE_OBJCOPY)

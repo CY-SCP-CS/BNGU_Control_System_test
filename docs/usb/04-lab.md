@@ -15,7 +15,7 @@ python tests/usb/echo_test.py --self-test
 | 检查 | 实际跑了什么 | 通过说明 |
 | --- | --- | --- |
 | [check_project.py](../../tests/usb/check_project.py) | 核对 `.ioc`、时钟计算、用户区、中断、CMake 与 4 个 Keil 目标 | 关键配置和文件引用符合预期。加 `--cubemx` 才会在临时副本中真正执行 Generate Code |
-| [host/run.py](../../tests/usb/host/run.py) | 在电脑上编译真实 BSP、CDC 接口、USB Device 核心与 CDC 类，用替身模拟 HAL、NVIC 和主机事件 | 能枚举、读完整描述符，处理控制请求、满队列、ZLP、暂停、复位、重连和连续数据 |
+| [host/run.py](../../tests/usb/host/run.py) | 先[独立测试 BSP](../../tests/usb/host/test_usb_port.c)，再编译实际 CDC 适配层、ST 协议栈和教程代码。模拟 HAL、NVIC 和主机事件 | 能处理提交失败、抢占、快速重连、枚举、描述符、满队列、ZLP 及连续数据 |
 | [echo_test.py](../../tests/usb/echo_test.py) 的 `--self-test` | pyserial 内存回环，完全不打开板子 | 检查脚本自己能生成、写出、读回和核对数据 |
 
 电脑端测试需要能生成本机可执行程序的编译器。若默认 `gcc` 不是电脑用的 GCC，PowerShell 可以先设置 `$env:CC` 指向本机 GCC 或 Clang 可执行文件。不要给这一步指定 `arm-none-eabi-gcc`。真实板子上的时钟、收发器、供电质量、线缆和操作系统驱动仍需要后面几步来验证。
@@ -44,7 +44,7 @@ cmake --build --preset SENTRY_Chassis_Debug --parallel 4
 
 这只是哨兵底盘示例，恢复应用时按[目标对照表](../../cmake/README.md)选你自己的板型和车组。常规文件为 `build/<预设名>/BNGU_Control_System.elf`。**正常应用不会自动回显，也不会主动把 VOFA+ 改到 USB。** 如果只测试枚举，正常应用不回复 `PING` 属于预期。
 
-使用 Keil 时，打开 [BNGU_Control_System.uvprojx](../../MDK-ARM/BNGU_Control_System.uvprojx)，选目标并执行 **Rebuild all target files**。现有四个目标默认都是正常应用。想在 Keil 调试回显时，可在练习副本中新建一个复制自现有目标的测试目标，给它单独的输出目录，在 C/C++ 的 Define 中追加 `BNGU_USB_CDC_ECHO=1`，保留原有宏，再完整重建。不要只在 `main.c` 里定义这个宏，BSP 源文件也需要看见它。这里已验证的是四个原目标及 CMake 的 Echo 配置。
+使用 Keil 时，打开 [BNGU_Control_System.uvprojx](../../MDK-ARM/BNGU_Control_System.uvprojx)，选目标并执行 **Rebuild all target files**。现有四个目标默认都是正常应用。调试回显时，可在副本中复制一个目标，给它单独的输出目录和名称，在 C/C++ 的 Define 中追加 `BNGU_USB_CDC_ECHO=1`，保留原有宏，再完整重建。开关由 `main.c` 选择运行路径，BSP 无需知道运行的是哪个应用。本次验证另建的 Keil 实验目标只在构建副本中。
 
 ## 3. 把固件放到目标板
 
@@ -126,7 +126,7 @@ USB 有主机超时。长时间把 CPU 停在断点上会改变总线行为。�
 | 提示设备描述符请求失败 | 确认 12 MHz、M6/N168/P2/Q7、PA11/12 AF10、PA9 未被占成 VBUS | 查 `OTG_FS_IRQHandler`、`HAL_PCD_ResetCallback`、`HAL_PCD_SetupStageCallback` 和 EP0 |
 | 有 VID/PID，没有 COM | 读配置描述符和两个接口，检查系统驱动绑定 | 查 `SET_CONFIGURATION` 和 `CDC_Init_FS` 是否发生 |
 | COM 打不开 | 关闭其他串口程序，确认端口没有变 | Linux 查看设备权限，Windows 查设备状态，区分调试器和板载 USB |
-| 能打开，发什么都无回复 | 核对文件名有 `Echo`，代码运行，关闭本地回显 | 看 `CDC_Receive_FS`、`s_rx.used`、`bsp_usb_cdc_echo_step`、`s_tx.used` 是否依次变化 |
+| 能打开，发什么都无回复 | 核对文件名有 `Echo`，代码运行，关闭本地回显 | 从 `CDC_Receive_FS` 追到 `app_usb_echo_process`，再查 `tx_pending`、`tx_in_flight` |
 | 开头能收，随后卡住 | 看 RX 空间是否小于 64，是否持续调用 `read` 和 `process` | 检查 `s_rx_paused`，确认主机也在读取，排除双向都等对方的情况 |
 | 恰好 64 或 256 字节才卡 | 查看 `s_in_flight`、类的 `TxState` 和主机是否还有 IN 请求 | 查 `USBD_CDC_DataIn` 的 ZLP 分支及 `CDC_TransmitCplt_FS`，不要手工清忙标志 |
 | 有偶发乱码、重复、少字节 | 用十六进制显示，检查实际长度、自动换行和本地回显 | 查指针生命周期、队列返回值和应用分帧，排除第二个发送入口 |
@@ -140,15 +140,15 @@ USB 有主机超时。长时间把 CPU 停在断点上会改变总线行为。�
 
 | 项目 | 结果 |
 | --- | --- |
-| CubeMX 6.18.1、FW_F4 V1.28.3 | 临时副本连续两轮真实生成，按[第 2 章的比较口径](02-board-and-cubemx.md)核对 136 个文件，两轮都一致 |
+| CubeMX 6.18.1、FW_F4 V1.28.3 | 临时副本连续两轮真实生成，按[第 2 章的比较口径](02-board-and-cubemx.md)核对 140 个文件，两轮都一致 |
 | GNU Arm GCC 14.3.1 | 4 个常规目标各 Debug、Release，加独立 Echo 共 9 份。原工作树和重生成副本均构建通过 |
 | 固件内容 | 重生成前后 6 个常规镜像和 Echo 的 Flash 内容逐字节一致。两个云台镜像只差原有 `app_gimbal_comm.c` 的编译时间字符串。Echo 的 HEX 和 ELF 所载入的字节一致 |
-| Keil Arm Compiler 6.24 | 重生成副本中 4 个目标完整重建，均为 0 个错误。核对 GCC、Keil 向量表，OTG_FS 均指向实际处理函数 |
-| 主机模拟 | 真实 ST 栈和 BSP 测过完整描述符、线编码、DTR/RTS、队列回绕、在途缓冲区、ZLP、复位和挂起恢复。两向队列填满后，交错传输 131137 字节并逐个比对 |
-| 其他检查 | Python 回环自测，底盘超时、功率模型和 VOFA 调试回归通过。第 3 章的 C 练习在模拟栈中验证了拆行、连发、错误行和 BUSY 重试 |
+| Keil Arm Compiler 6.24 | 在重生成副本中重建 4 个常规目标及独立 Echo，均为 0 个错误。核对 GCC、Keil 的 OTG_FS 向量、控制入口与回显入口 |
+| 主机模拟 | 独立端口模拟提交失败及读写之间重连。实际 ST 栈覆盖描述符、控制线、满队列、ZLP、挂起、复位，逐字节核对 8197 字节发送与 131137 字节回显 |
+| 其他检查 | 编译运行教程中的 PING、文本、日志、会话导出及 VOFA+ 示例。Python 回环、底盘控制、功率模型和原 VOFA 调试回归通过 |
 | 硬件验收 | 本次没有连接到可供测试的目标板。未烧录，尚需确认真实枚举、收发、拔插、睡眠唤醒、功耗及控制时延 |
 
-以 `SENTRY_Chassis_Debug` 为例，链接报告的普通 RAM 从 79192 增至 84872 字节，增加 5680 字节。Flash 从 100756 增至 124348 字节，增加 23592 字节。这个数字包括 ST 栈、HAL 和本项目代码，不能只按两个环形队列估算。链接结果也不代表测过运行时最大栈深度。
+以 `SENTRY_Chassis_Debug` 为例，普通 RAM 从上一版 USB 的 84872 增至 84880 字节，Flash 从 124348 增至 124764 字节。这轮分别增加 8 和 416 字节。接入 USB 前的基线为 79192 和 100756 字节。链接报告无法代替运行时栈深度或控制周期测量。
 
 **配置与日志说明**
 
@@ -167,4 +167,4 @@ USB 有主机超时。长时间把 CPU 停在断点上会改变总线行为。�
 | 常规应用控制周期、最长执行时间、RX/TX 峰值 | 待填 |
 | 已恢复正确板型的常规固件，BOOT 为默认状态 | 待填 |
 
-[回到导读](README.md) · [返回驱动源码讲解](03-driver.md) · [离线交互实验](lab.html)
+[回到导读](README.md) · [返回驱动源码讲解](03-driver.md) · [下一章，业务接入](05-integration.md) · [离线交互实验](lab.html)

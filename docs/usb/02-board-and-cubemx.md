@@ -151,8 +151,8 @@ CubeMX 记录的是配置，生成器只会按模板保留特定用户区。这�
 | 归谁维护 | 文件或区域 | 下次修改时怎么做 |
 | --- | --- | --- |
 | CubeMX 和 ST | HAL、USB Device Library、描述符、初始化、`cmake/stm32cubemx/CMakeLists.txt` | 优先在 `.ioc` 配置，不直接手改库函数 |
-| CubeMX 文件内的用户区 | `main.c` 的 Includes、2、3，`usbd_cdc_if.c` 的 INCLUDE、3、4、5、6、7、13，`usbd_conf.c` 的 2、3 | 保留原注释和编号，在标记之间放最少的调用和状态处理 |
-| 本项目 | [BSP](../../Self_core/Bsp/bsp_usb_cdc.c)、根 [CMakeLists.txt](../../CMakeLists.txt)、四个 Keil 目标、测试和教程 | 照常维护并提交。新增源文件时核对两套构建系统 |
+| CubeMX 文件内的用户区 | `main.c` 的 Includes、PD、2、3，`usbd_cdc_if.c` 的 INCLUDE、PRIVATE_DEFINES、PRIVATE_FUNCTIONS_DECLARATION、3、4、5、6、7、13、PRIVATE_FUNCTIONS_IMPLEMENTATION，`usbd_conf.c` 的 2、3 | 保留标记，CDC 适配函数和类回调都放在对应用户区 |
+| 本项目 | [BSP](../../Self_core/Bsp/bsp_usb_cdc.c)、[回显应用](../../Self_core/App/common/diagnostic/app_usb_echo.c)、根 [CMakeLists.txt](../../CMakeLists.txt)、四个 Keil 目标、测试和教程 | 新增源文件时核对两套构建系统 |
 
 先保证你能恢复自己的改动，再生成。下面命令在仓库根目录运行。第一条只读检查，第二条会复制固件工程到 `build` 下临时目录，在副本里连续执行两轮加载、保存和生成，再和原文件比较。路径换成本机的 Windows 版 CubeMX。命令行方式见 [STM32CubeMX 用户手册 UM1718](https://www.st.com/resource/en/user_manual/dm00104712-stm32cubemx-for-stm32-configuration-and-initialization-c-code-generation-stmicroelectronics.pdf#page=48)。
 
@@ -161,6 +161,17 @@ python tests/usb/check_project.py
 python tests/usb/check_project.py --cubemx "D:\stm32\STM32MX\SOFTWEAR\STM32CubeMX.exe" --rounds 2
 ```
 
-脚本会比较当前选定的 136 个文件，统一 CRLF/LF，并忽略 CubeMX 6.18.1 在生成的 CMake 库名后附带的一处回车和制表符。其他差异会列出文件名。测试通过后仍需编译。升级 CubeMX、固件包，关闭再重新启用 CDC，或修改生成工具链，都可能改变用户区模板和文件列表，不能用本次验证替代复查。
+脚本会比较当前选定的 140 个文件，统一 CRLF/LF，并忽略 CubeMX 6.18.1 在生成的 CMake 库名后附带的一处回车和制表符。其他差异会列出文件名。把 `--keep-generated` 加到第二条命令末尾，可保留副本，再进入打印出的目录独立编译。默认运行结束后清理临时目录。升级 CubeMX、固件包，关闭再重新启用 CDC，或修改生成工具链，都可能改变用户区模板和文件列表，改动后需要重新验证。
+
+### 下次需求变化，先决定该改哪一层
+
+| 需求 | 修改位置 | 需要一起检查的地方 |
+| --- | --- | --- |
+| 改 PA11、PA12、时钟或 CDC 缓冲区 | `.ioc` | 重新生成，检查适配层编译期断言和描述符 |
+| 更换 USB 设备库 | `usbd_cdc_if.c` 中的适配函数 | 静态缓冲区、回调时机、在途所有权、OTG_FS 临界区 |
+| 调整收发队列容量 | `bsp_usb_cdc.h` | 链接报告、满队列测试、接收恢复阈值和示例中的容量计算 |
+| 新增遥测格式、命令字或业务超时 | Drv 的协议模块和适配文件，App 中的调度入口 | 只使用公共 BSP 接口，确保同一字节流只有一个解析入口 |
+
+`USB_DEVICE/App` 是 CubeMX 生成的 USB 适配目录，`Self_core/App` 是本工程的机器人应用层。两者同名，职责不同。工程检查会限制私有回调头的引用范围，主机测试还会在没有 ST 中间件目录时单独编译驱动。
 
 [回到导读](README.md) · [下一章，沿着 5 个字节读源码](03-driver.md)

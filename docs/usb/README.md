@@ -15,6 +15,7 @@
 | 对照原理图配置 CubeMX | [02 · 从 J7 到 48 MHz](02-board-and-cubemx.md) | 逐项检查引脚、供电、时钟、中断、CDC 和 Generate Code |
 | 自己写驱动或接业务 | [03 · 沿着 5 个字节读源码](03-driver.md) | 理解中断、环形队列、收发完成、背压及应用分帧 |
 | 有板子，想看第一个字节回来 | [04 · 编译、上板和定位故障](04-lab.md) | 区分固件，跑二进制回显，找出收发停在哪一层 |
+| 准备接入实际项目 | [05 · 用 USB 发命令、日志和遥测](05-integration.md) | 按队列余量发送长数据，隔离重连前后的请求，复用 VOFA+ |
 
 ## 先认清两份固件
 
@@ -50,7 +51,7 @@ python tests/usb/echo_test.py --port COM7 --rounds 3
 ## 查代码时只记住三个入口
 
 - [工程配置](../../BNGU_Control_System.ioc)决定 CubeMX 下次会生成什么。改时钟、引脚、类和中断，从这里开始。
-- [bsp_usb_cdc.h](../../Self_core/Bsp/bsp_usb_cdc.h)给业务调用。日常先看 `read`、`write`、`get_status` 三个接口。
+- [bsp_usb_cdc.h](../../Self_core/Bsp/bsp_usb_cdc.h)给业务调用。短帧先看 `read`、`write`，长数据看 `write_some`。同一连接内的命令应答用 `read_session` 和 `write_session`。
 - [main.c](../../Core/Src/main.c)说明它们何时运行。设备初始化一次，主循环每次调用 `bsp_usb_cdc_process()`。不要把这段工作移到 1 kHz 控制中断里。
 
 本教程按当前分支随附的 ST 库和生成代码编写。板级依据为《RoboMaster 开发板 C 型用户手册》《RoBoMaster 开发板 C 型原理图》和《RoboMaster 开发板 C 型位号图》，[第 2 章](02-board-and-cubemx.md)给出翻页位置。

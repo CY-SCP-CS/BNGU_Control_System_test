@@ -31,6 +31,7 @@
 /* USER CODE BEGIN Includes */
 #include "app_init.h"
 #include "app_control.h"
+#include "app_usb_echo.h"
 #include "bsp_cfg.h"
 #include "bsp_tim.h"
 #include "bsp_usb_cdc.h"
@@ -43,7 +44,9 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#ifndef BNGU_USB_CDC_ECHO
+#define BNGU_USB_CDC_ECHO 0
+#endif
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -126,7 +129,7 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 #if BNGU_USB_CDC_ECHO
-    bsp_usb_cdc_echo_step();
+    app_usb_echo_process();
 #else
     app_control_process();
 #endif
