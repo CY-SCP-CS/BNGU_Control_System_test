@@ -57,6 +57,9 @@ cmake-build-*/
 /tools/
 /test/
 /tests/*
+!/tests/test_armored_launcher.c
+!/tests/stubs_launcher/
+!/tests/run_armored_launcher.ps1
 !/tests/chassis/
 /tests/chassis/*
 !/tests/chassis/test_can_timeout.c

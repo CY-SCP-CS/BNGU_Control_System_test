@@ -8,9 +8,9 @@
 #include "Config/armored/armored_cfg.h"
 
 /* 摄像头 Pitch 实测位置，抬头时编码器读数减小。 */
-#define HERO_PITCH_TOP_COUNT     3875U
-#define HERO_PITCH_CENTER_COUNT  4614U
-#define HERO_PITCH_BOTTOM_COUNT  4830U
+#define HERO_PITCH_TOP_COUNT     2211U
+#define HERO_PITCH_CENTER_COUNT  3053U
+#define HERO_PITCH_BOTTOM_COUNT  3513U
 
 /** 云台实际运行状态 */
 typedef struct {
@@ -18,6 +18,12 @@ typedef struct {
     bool yaw_ready;
     bool pitch_ready;
     bool imu_ready;
+
+    /* 车体 ZYX 姿态，独立于电机和跟随控制的就绪判断。 */
+    bool attitude_valid;
+    float imu_yaw_deg;
+    float imu_pitch_deg;
+    float imu_roll_deg;
 
     /* Yaw 反馈 */
     float yaw_relative_deg;  // 相对底盘角度，°

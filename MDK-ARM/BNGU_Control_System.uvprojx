@@ -1172,9 +1172,19 @@
               <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_extension_ctrl.c</FilePath>
             </File>
             <File>
+              <FileName>app_Armored_launcher.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_launcher.c</FilePath>
+            </File>
+            <File>
               <FileName>app_Armored_extension_ctrl.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_extension_ctrl.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_launcher.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_launcher.h</FilePath>
             </File>
           </Files>
         </Group>
@@ -2364,9 +2374,19 @@
               <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_extension_ctrl.c</FilePath>
             </File>
             <File>
+              <FileName>app_Armored_launcher.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_launcher.c</FilePath>
+            </File>
+            <File>
               <FileName>app_Armored_extension_ctrl.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_extension_ctrl.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_launcher.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_launcher.h</FilePath>
             </File>
           </Files>
         </Group>
@@ -3625,9 +3645,19 @@
               <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_extension_ctrl.c</FilePath>
             </File>
             <File>
+              <FileName>app_Armored_launcher.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_launcher.c</FilePath>
+            </File>
+            <File>
               <FileName>app_Armored_extension_ctrl.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_extension_ctrl.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_launcher.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_launcher.h</FilePath>
             </File>
           </Files>
         </Group>
@@ -4817,9 +4847,19 @@
               <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_extension_ctrl.c</FilePath>
             </File>
             <File>
+              <FileName>app_Armored_launcher.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_launcher.c</FilePath>
+            </File>
+            <File>
               <FileName>app_Armored_extension_ctrl.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_extension_ctrl.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_launcher.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_launcher.h</FilePath>
             </File>
           </Files>
         </Group>
@@ -6078,9 +6118,19 @@
               <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_extension_ctrl.c</FilePath>
             </File>
             <File>
+              <FileName>app_Armored_launcher.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_launcher.c</FilePath>
+            </File>
+            <File>
               <FileName>app_Armored_extension_ctrl.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_extension_ctrl.h</FilePath>
+            </File>
+            <File>
+              <FileName>app_Armored_launcher.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Self_core\App\Armored\gimbal\app_Armored_launcher.h</FilePath>
             </File>
           </Files>
         </Group>

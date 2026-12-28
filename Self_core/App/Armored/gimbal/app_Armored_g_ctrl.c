@@ -7,6 +7,7 @@
 #include "App/common/communication/app_gimbal_comm.h"
 #include "App/Armored/gimbal/app_Armored_gimbal.h"
 #include "App/Armored/gimbal/app_Armored_extension_ctrl.h"
+#include "App/Armored/gimbal/app_Armored_launcher.h"
 #include "Drv/Drv_servo/drv_servo_port.h"
 #include "Lib/Lib_math/lib_math.h"
 
@@ -17,6 +18,8 @@ typedef struct {
     Armored_lift_cmd_t lift;
     Armored_servo_cmd_t servo;
     Armored_pc_cmd_t pc;
+    volatile feeder_mode_t feeder;  // 尚未绑定输入，默认 STOP
+    volatile float friction_speed_rad_s;  // 尚未绑定输入，默认零电流
 } armored_upper_cmd_t;
 
 static armored_upper_cmd_t s_cmd;
@@ -36,6 +39,7 @@ typedef struct {
 typedef struct {
     uint8_t phase_4ms;    // 4ms 周期内的当前相位
     uint8_t servo_ticks;  // 舵机20ms分频计数
+    uint8_t attitude_sequence;  // 每个 0x161 发送周期加一，自然回绕
 } armored_scheduler_t;
 
 /** 云台板总控 */
@@ -43,7 +47,6 @@ typedef struct {
     gimbal_control_t gimbal;
     armored_scheduler_t scheduler;
     // 后续添加自动动作
-    // 后续添加发射机构
 } armored_upper_ctrl_t;
 
 static armored_upper_ctrl_t s_ctrl;
@@ -59,6 +62,7 @@ void app_armored_g_ctrl_init(drv_imu_t *imu)
     app_armored_gimbal_init(imu);
     /* 伸缩、升降初始化 */
     app_armored_extension_init();
+    launcher_init();
     /* 舵机初始化 */
     drv_servo_port_init();
 }
@@ -125,6 +129,18 @@ static void armored_gimbal_pc_control(void)
     /* 每4ms执行一次位置闭环 */
     gimbal_yaw_ctrl_world_angle(s_ctrl.gimbal.target_yaw_deg);
     gimbal_pitch_ctrl_angle(s_ctrl.gimbal.target_pitch_deg);
+}
+
+static void armored_pc_attitude_send(void)
+{
+    const Armored_pc_attitude_t attitude = {
+        .yaw_rad = lib_deg_to_rad(s_feedback.imu_yaw_deg),
+        .pitch_rad = lib_deg_to_rad(s_feedback.imu_pitch_deg),
+        .roll_rad = lib_deg_to_rad(s_feedback.imu_roll_deg),
+        .valid = s_feedback.attitude_valid,
+        .sequence = s_ctrl.scheduler.attitude_sequence++,
+    };
+    app_gimbal_armored_pc_attitude_tx(&attitude);
 }
 
 /**向小电脑反馈云台姿态数据 */
@@ -261,6 +277,8 @@ void app_armored_g_ctrl_1khz(void)
         s_cmd.extension.mode = ARMORED_GANTRY_MODE_STOP;
         s_cmd.lift.mode = ARMORED_GANTRY_MODE_STOP;
         s_cmd.servo.enable = 0U;
+        s_cmd.feeder = FEEDER_STOP;
+        s_cmd.friction_speed_rad_s = 0.0f;
     }
     /* 每1ms更新IMU，第2ms自动查询Yaw */
     const bool gimbal_due = app_armored_gimbal_tick_1khz();
@@ -268,7 +286,11 @@ void app_armored_g_ctrl_1khz(void)
     armored_upper_feedback_update();
     /* CAN2 电机调度 和 CAN1 通信调度*/
     switch (s_ctrl.scheduler.phase_4ms) {
-    case 1: break;
+    case 1:
+        armored_pc_attitude_send();
+        launcher_ctrl(s_cmd.feeder, s_cmd.friction_speed_rad_s);
+        launcher_frame_send_currents();
+        break;
     case 2:
         armored_pc_feedback_send();
         break;

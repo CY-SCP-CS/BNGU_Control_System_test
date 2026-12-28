@@ -58,6 +58,8 @@ add_executable(${CMAKE_PROJECT_NAME}
         Self_core/App/Armored/gimbal/app_Armored_gimbal.c
         Self_core/App/Armored/gimbal/app_Armored_extension_ctrl.c
         Self_core/App/Armored/gimbal/app_Armored_extension_ctrl.h
+        Self_core/App/Armored/gimbal/app_Armored_launcher.c
+        Self_core/App/Armored/gimbal/app_Armored_launcher.h
         Self_core/App/Armored/app_Armored_keymap.c
         Self_core/App/Armored/app_Armored_keymap.h
         Self_core/App/common/input/app_input.c

@@ -181,6 +181,7 @@ void app_gimbal_comm_quat_tx(int16_t q0, int16_t q1, int16_t q2, int16_t q3);
 #define ARMORED_CAN_ID_EXTENSION_CMD  0x152U  // 伸缩控制
 #define ARMORED_CAN_ID_LIFT_CMD       0x153U  // 升降控制
 #define ARMORED_CAN_ID_SERVO_CMD      0x154U  // 舵机控制
+#define ARMORED_CAN_ID_PC_ATTITUDE  0x161U  // 云台板 IMU 车体姿态
 #define ARMORED_CAN_ID_PC_FEEDBACK  0x163U  // 云台角度反馈
 #define ARMORED_CAN_ID_PC_CMD       0x165U  // 小电脑控制命令
 
@@ -333,7 +334,7 @@ uint8_t app_chassis_armored_servo_cmd_tx(const Armored_servo_cmd_t *cmd);
  */
 uint8_t app_gimbal_armored_servo_cmd_rx(Armored_servo_cmd_t *out);
 
-/** 0x165 扩展帧，DLC=8。小端 int16_t， [0..1] Yaw 增量、[2..3] Pitch 增量（mrad），
+/** 0x165 标准帧，DLC=8。小端 int16_t， [0..1] Yaw 增量、[2..3] Pitch 增量（mrad），
  *  [4..5] 底盘角速度（mrad/s），[6..7] 预留。解包后使用 rad 和 rad/s。 */
 typedef struct {
     float yaw_delta_rad;    // Yaw 角度增量，rad，编码器增大为正
@@ -356,6 +357,17 @@ uint8_t app_armored_pc_cmd_take(Armored_pc_cmd_t *out);
  * @return 逆时针为正的角速度（rad/s），无帧或过期时返回零。
  */
 float app_armored_pc_chassis_wz(uint32_t timeout_ms);
+
+/** 0x161：车体姿态，小端 i16 mrad × 3、有效位、周期序号。 */
+typedef struct {
+    float yaw_rad;
+    float pitch_rad;
+    float roll_rad;
+    uint8_t valid;
+    uint8_t sequence;
+} Armored_pc_attitude_t;
+
+uint8_t app_gimbal_armored_pc_attitude_tx(const Armored_pc_attitude_t *attitude);
 
 /** 0x163 角度反馈，DLC=8。小端 float32，[0..3] Yaw，[4..7] Pitch，单位 rad。 */
 typedef struct {
