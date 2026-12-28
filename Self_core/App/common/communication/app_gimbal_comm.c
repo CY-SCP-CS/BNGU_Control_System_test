@@ -788,6 +788,23 @@ void app_armored_pc_cmd_clear(void)
     __set_PRIMASK(irq_state);
 }
 
+uint8_t app_gimbal_armored_pc_attitude_tx(const Armored_pc_attitude_t *attitude)
+{
+    if (!attitude) {return 1U;}
+    uint8_t data[8] = {0};
+    data[7] = attitude->sequence;
+    /* 无效时仍发周期帧，避免接收端沿用旧姿态。 */
+    if (attitude->valid && isfinite(attitude->yaw_rad) && isfinite(attitude->pitch_rad) &&
+        isfinite(attitude->roll_rad) && fabsf(attitude->yaw_rad) <= 3.142f &&
+        fabsf(attitude->pitch_rad) <= 1.571f && fabsf(attitude->roll_rad) <= 3.142f) {
+        armored_write_u16(data,     (uint16_t)lroundf(attitude->yaw_rad * 1000.0f));
+        armored_write_u16(data + 2, (uint16_t)lroundf(attitude->pitch_rad * 1000.0f));
+        armored_write_u16(data + 4, (uint16_t)lroundf(attitude->roll_rad * 1000.0f));
+        data[6] = 1U;
+    }
+    return bsp_can_tx(&hcan1, ARMORED_CAN_ID_PC_ATTITUDE, data);
+}
+
 uint8_t app_gimbal_armored_pc_feedback_tx(const Armored_pc_feedback_t *feedback)
 {
     if (!feedback || !isfinite(feedback->yaw_rad) || !isfinite(feedback->pitch_rad)) {
