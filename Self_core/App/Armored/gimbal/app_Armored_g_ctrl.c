@@ -16,7 +16,7 @@ typedef struct {
     Armored_gimbal_cmd_t gimbal;
     Armored_extension_cmd_t extension;
     Armored_lift_cmd_t lift;
-    Armored_servo_cmd_t servo;
+    Armored_aux_cmd_t aux;
     Armored_pc_cmd_t pc;
     volatile feeder_mode_t feeder;  // 尚未绑定输入，默认 STOP
     volatile float friction_speed_rad_s;  // 尚未绑定输入，默认零电流
@@ -76,8 +76,8 @@ static void armored_upper_read_cmd(void)
     app_gimbal_armored_extension_cmd_rx(&s_cmd.extension);
     /* 0x153 升降控制 */
     app_gimbal_armored_lift_cmd_rx(&s_cmd.lift);
-    /* 0x154 舵机控制 */
-    app_gimbal_armored_servo_cmd_rx(&s_cmd.servo);
+    /* 0x154 辅助机构，统一在全局停止判断后分发。 */
+    app_gimbal_armored_aux_cmd_rx(&s_cmd.aux);
 }
 
 /** 更新云台实际运行状态。 */
@@ -260,10 +260,22 @@ static void armored_lift_control(void)
     }
 }
 
+static void armored_launcher_control(void)
+{
+#if ARMORED_FEEDER_TEST_ENABLE
+    /* B6 仅允许独立调速。台架模式不响应 B7。 */
+    const float speed = s_cmd.aux.feeder_enable == 1U
+                      ? launcher_debug.feeder.param.test_speed_rad_s : 0.0f;
+    feeder_speed_test(speed);
+#else
+    launcher_ctrl(s_cmd.feeder, s_cmd.friction_speed_rad_s);
+#endif
+}
+
 static void armored_servo_control(void)
 {
-    if (!s_cmd.servo.enable) {return;}
-    drv_servo_port_set_pulse(s_cmd.servo.pulse1_us,s_cmd.servo.pulse2_us);
+    if (!s_cmd.aux.servo_enable) {return;}
+    drv_servo_port_set_pulse(s_cmd.aux.pulse1_us, s_cmd.aux.pulse2_us);
 }
 
 void app_armored_g_ctrl_1khz(void)
@@ -276,7 +288,7 @@ void app_armored_g_ctrl_1khz(void)
     if (s_cmd.gimbal.source == ARMORED_CMD_SOURCE_STOP) {
         s_cmd.extension.mode = ARMORED_GANTRY_MODE_STOP;
         s_cmd.lift.mode = ARMORED_GANTRY_MODE_STOP;
-        s_cmd.servo.enable = 0U;
+        s_cmd.aux = (Armored_aux_cmd_t){0};
         s_cmd.feeder = FEEDER_STOP;
         s_cmd.friction_speed_rad_s = 0.0f;
     }
@@ -288,7 +300,7 @@ void app_armored_g_ctrl_1khz(void)
     switch (s_ctrl.scheduler.phase_4ms) {
     case 1:
         armored_pc_attitude_send();
-        launcher_ctrl(s_cmd.feeder, s_cmd.friction_speed_rad_s);
+        armored_launcher_control();
         launcher_frame_send_currents();
         break;
     case 2:

@@ -27,7 +27,8 @@
 typedef enum {
     FEEDER_STATE_STOP = 0,
     FEEDER_STATE_HOLD,
-    FEEDER_STATE_MOVING
+    FEEDER_STATE_MOVING,
+    FEEDER_STATE_SPEED_TEST
 } feeder_state_t;
 
 typedef struct {
@@ -131,28 +132,29 @@ void launcher_init(void)
 }
 
 /* Watch 逐项写入时，未填完的控制参数不能启动动作。 */
-static bool feeder_param_valid(const feeder_param_t *p)
+static bool feeder_speed_param_valid(const feeder_param_t *p)
 {
-    return isfinite(p->position_kp) && p->position_kp > 0.0f &&
-           isfinite(p->speed_kp) && p->speed_kp > 0.0f &&
+    return isfinite(p->speed_kp) && p->speed_kp > 0.0f &&
            isfinite(p->speed_ki) && p->speed_ki >= 0.0f &&
            isfinite(p->speed_max_iout) && p->speed_max_iout >= 0.0f &&
            isfinite(p->max_speed) && p->max_speed > 0.0f &&
+           isfinite(p->max_current) && p->max_current > 0.0f;
+}
+
+static bool feeder_param_valid(const feeder_param_t *p)
+{
+    return feeder_speed_param_valid(p) &&
+           isfinite(p->position_kp) && p->position_kp > 0.0f &&
            isfinite(p->max_acceleration) && p->max_acceleration > 0.0f &&
-           isfinite(p->max_current) && p->max_current > 0.0f &&
            isfinite(p->position_tolerance) && p->position_tolerance > 0.0f &&
            p->position_tolerance < FEEDER_STEP_ANGLE &&
            isfinite(p->speed_tolerance) && p->speed_tolerance > 0.0f;
 }
 
 /* 在线修改增益时保留积分和历史误差。 */
-static void feeder_param_update(const feeder_param_t *p)
+static void feeder_speed_param_update(const feeder_param_t *p)
 {
-    lib_pid_t *pos = &s_feeder.position_loop;
     lib_pid_t *speed = &s_feeder.speed_loop;
-    pos->kp = p->position_kp;
-    pos->max_out = p->max_speed;
-    pos->min_out = -pos->max_out;
     speed->kp = p->speed_kp;
     speed->ki = p->speed_ki;
     speed->max_out = lib_clamp(p->max_current, 0.0f, DRV_MOTOR_M3508_CURRENT_MAX);
@@ -198,16 +200,25 @@ static void feeder_state_update(feeder_mode_t mode)
     }
 }
 
+static void feeder_speed_execute(const feeder_param_t *p)
+{
+    feeder_speed_param_update(p);
+    const float current = lib_pid_calc(&s_feeder.speed_loop, s_feeder.target_speed,
+                                       s_feeder.actual_speed, LAUNCHER_DT);
+    s_feeder.send_current = (int16_t)current;
+}
+
 static void feeder_control_execute(const feeder_param_t *p)
 {
+    s_feeder.position_loop.kp = p->position_kp;
+    s_feeder.position_loop.max_out = p->max_speed;
+    s_feeder.position_loop.min_out = -p->max_speed;
     const float ref = lib_pid_calc(&s_feeder.position_loop, s_feeder.target_angle,
                                    s_feeder.actual_angle, LAUNCHER_DT);
     const float delta = p->max_acceleration * LAUNCHER_DT;
     s_feeder.target_speed += lib_clamp(ref - s_feeder.target_speed, -delta, delta);
     s_feeder.target_speed = lib_clamp(s_feeder.target_speed, -p->max_speed, p->max_speed);
-    const float current = lib_pid_calc(&s_feeder.speed_loop, s_feeder.target_speed,
-                                       s_feeder.actual_speed, LAUNCHER_DT);
-    s_feeder.send_current = (int16_t)current;
+    feeder_speed_execute(p);
 
     /* 位置和两种速度均稳定 20 ms 后，保持原分度目标。 */
     if (fabsf(s_feeder.target_angle - s_feeder.actual_angle) <= p->position_tolerance &&
@@ -220,39 +231,42 @@ static void feeder_control_execute(const feeder_param_t *p)
     }
 }
 
-static void feeder_ctrl(feeder_mode_t mode)
+static feeder_feedback_t feeder_feedback_update(void)
 {
-    if (!s_launcher_initialized) return;
-
     /* 在同一个临界区读取 64 位累计值和同帧的速度、电流。 */
     const uint32_t irq = __get_PRIMASK();
     __disable_irq();
     const feeder_feedback_t fb = s_feedback;
     __set_PRIMASK(irq);
-    const feeder_param_t p = launcher_debug.feeder.param;
     s_feeder.actual_angle = (float)fb.count * FEEDER_RAD_PER_COUNT;
     s_feeder.actual_speed = lib_rpm_to_rad_s(fb.motor.speed) / DRV_MOTOR_M3508_REDUCTION;
+    return fb;
+}
 
-    if (!fb.valid || !feeder_param_valid(&p)) {
-        mode = FEEDER_STOP;
-    }
-    feeder_state_update(mode);
-    if (s_feeder.state != FEEDER_STATE_STOP) {
-        feeder_param_update(&p);
-        feeder_control_execute(&p);
-    }
-
+static void feeder_monitor_update(const feeder_feedback_t *fb)
+{
     launcher_debug.feeder.monitor = (feeder_monitor_t){
         .actual_angle = s_feeder.actual_angle,
         .target_angle = s_feeder.target_angle,
         .angle_error = s_feeder.target_angle - s_feeder.actual_angle,
         .actual_speed = s_feeder.actual_speed,
         .target_speed = s_feeder.target_speed,
-        .feedback_current = fb.motor.current,
+        .feedback_current = fb->motor.current,
         .output_current = s_feeder.send_current,
         .state = s_feeder.state,
         .in_position = s_feeder.settle_count == FEEDER_SETTLE_TICKS,
     };
+}
+
+static void feeder_ctrl(feeder_mode_t mode)
+{
+    if (!s_launcher_initialized) return;
+    const feeder_feedback_t fb = feeder_feedback_update();
+    const feeder_param_t p = launcher_debug.feeder.param;
+    if (s_feeder.state == FEEDER_STATE_SPEED_TEST) feeder_stop();
+    feeder_state_update(fb.valid && feeder_param_valid(&p) ? mode : FEEDER_STOP);
+    if (s_feeder.state != FEEDER_STATE_STOP) feeder_control_execute(&p);
+    feeder_monitor_update(&fb);
 }
 
 static bool friction_param_valid(const friction_param_t *p)
@@ -312,6 +326,28 @@ void launcher_ctrl(feeder_mode_t feeder_mode, float friction_speed_rad_s)
     feeder_ctrl(feeder_mode);
     friction_ctrl(friction_speed_rad_s);
 }
+
+#if ARMORED_FEEDER_TEST_ENABLE
+void feeder_speed_test(float speed_rad_s)
+{
+    if (!s_launcher_initialized) return;
+    friction_ctrl(0.0f);
+    const feeder_feedback_t fb = feeder_feedback_update();
+    const feeder_param_t p = launcher_debug.feeder.param;
+    if (!fb.valid || !isfinite(speed_rad_s) || speed_rad_s == 0.0f ||
+        !feeder_speed_param_valid(&p)) {
+        feeder_stop();
+    } else {
+        /* 仅进入时清除原目标和积分，连续调速时保留 PI 状态。 */
+        if (s_feeder.state != FEEDER_STATE_SPEED_TEST) feeder_stop();
+        s_feeder.state = FEEDER_STATE_SPEED_TEST;
+        s_feeder.target_angle = s_feeder.actual_angle;
+        s_feeder.target_speed = lib_clamp(speed_rad_s, -p.max_speed, p.max_speed);
+        feeder_speed_execute(&p);
+    }
+    feeder_monitor_update(&fb);
+}
+#endif
 
 void launcher_frame_send_currents(void)
 {

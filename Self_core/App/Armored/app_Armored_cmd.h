@@ -62,6 +62,12 @@ typedef struct {
     uint16_t pulse2_us;  // 舵机2目标脉宽，μs
 } armored_servo_cmd_t;
 
+/** 拨盘与加速轮的持续使能请求，零值表示关闭。 */
+typedef struct {
+    uint8_t feeder_enable;
+    uint8_t friction_enable;
+} armored_launcher_cmd_t;
+
 typedef struct {
     uint8_t enable;
     uint8_t follow_gimbal; // 1 由总控计算跟随角速度，0 直接使用 wz
@@ -84,6 +90,7 @@ typedef struct {
     armored_extension_cmd_t extension; // 伸缩
     armored_lift_cmd_t lift;           // 升降
     armored_servo_cmd_t servo;         // 舵机
+    armored_launcher_cmd_t launcher;   // 拨盘和加速轮
 
 } armored_cmd_t;
 

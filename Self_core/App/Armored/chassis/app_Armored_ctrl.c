@@ -110,7 +110,7 @@ typedef struct {
 /** 底盘任务调度状态 */
 typedef struct {
     uint8_t can1_phase;     // CAN1 4ms 调度相位
-    uint8_t servo_ticks;    // 舵机 20ms 分频计数
+    uint8_t aux_ticks;    // 辅助机构 20ms 分频计数
 
     /* CAN2 调度 */
     uint8_t can2_phase;       // CAN2 4ms 调度相位
@@ -591,24 +591,26 @@ static void armored_lift_cmd_send(void)
     app_chassis_armored_lift_cmd_tx(&cmd);
 }
 
-static void armored_servo_cmd_send(void)
+static void armored_aux_cmd_send(void)
 {
-    Armored_servo_cmd_t cmd = {0};
+    Armored_aux_cmd_t cmd = {0};
 
     if (s_cmd.valid &&(s_cmd.source == ARMORED_SOURCE_DBUS ||s_cmd.source == ARMORED_SOURCE_PC)) {
-        cmd.enable = s_cmd.servo.enable;
+        cmd.servo_enable = s_cmd.servo.enable;
         cmd.pulse1_us = s_cmd.servo.pulse1_us;
         cmd.pulse2_us = s_cmd.servo.pulse2_us;
+        cmd.feeder_enable = s_cmd.launcher.feeder_enable;
+        cmd.friction_enable = s_cmd.launcher.friction_enable;
     }
 
-    app_chassis_armored_servo_cmd_tx(&cmd);
+    app_chassis_armored_aux_cmd_tx(&cmd);
 }
 
 /** CAN1 板间通信错峰调度，每 1ms 调用一次。 */
 static void armored_can1_schedule_1khz(void)
 {
     ++s_ctrl.scheduler.can1_phase;
-    ++s_ctrl.scheduler.servo_ticks;
+    ++s_ctrl.scheduler.aux_ticks;
 
     switch (s_ctrl.scheduler.can1_phase) {
     case 1:
@@ -624,9 +626,9 @@ static void armored_can1_schedule_1khz(void)
         break;
 
     case 4:
-        if (s_ctrl.scheduler.servo_ticks >= 20U) {
-            s_ctrl.scheduler.servo_ticks = 0U;
-            armored_servo_cmd_send();
+        if (s_ctrl.scheduler.aux_ticks >= 20U) {
+            s_ctrl.scheduler.aux_ticks = 0U;
+            armored_aux_cmd_send();
         }
         break;
 
