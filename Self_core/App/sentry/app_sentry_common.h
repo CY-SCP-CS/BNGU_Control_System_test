@@ -85,7 +85,7 @@ typedef struct {
 #define SENTRY_GIMBAL_PITCH_JOINT_MIN   (-35.0f * LIB_PI / 180.0f) // 相对编码器机械零位的关节下限，rad。
 #define SENTRY_GIMBAL_PITCH_JOINT_MAX   (25.0f * LIB_PI / 180.0f)  // 相对编码器机械零位的关节上限，rad。
 #define SENTRY_GIMBAL_PITCH_SOFT_ZONE   (5.0f * LIB_PI / 180.0f)   // pitch 软限位减速区，rad。
-#define SENTRY_GIMBAL_PITCH_SPEED_LPF_HZ 25.0f // pitch 速度低通截止频率，Hz（与 PID 内部 25 Hz 共同抑制 50~100 Hz 噪点）。
+#define SENTRY_GIMBAL_PITCH_SPEED_LPF_HZ 16.0f // pitch 双级速度低通截止频率，Hz（16×16 Hz 压低 35~45 Hz 增益 12%~18%，支撑 kd=1900 压 3.5 Hz 点头）。
 #define SENTRY_PITCH_FF_FIRE_MUTE_MS     150U  // 开火及停火余震期间屏蔽 pitch 加速度前馈时长，ms。
 #define SENTRY_GIMBAL_I_DEADBAND_RAD     (0.12f * LIB_PI / 180.0f) // 云台积分微死区，rad（防 ±0.12° 粘滑微震）。
 #define SENTRY_GIMBAL_I_SEP_LOW_RAD      (1.0f  * LIB_PI / 180.0f) // 云台全速积分误差上限，rad。
@@ -129,14 +129,27 @@ typedef struct {
 
 #define SENTRY_DISC_TAR_SPEED     400.0f // 拨弹轮目标角速度，rad/s。
 #define SENTRY_FRICTION_TAR_SPEED 700.0f // 摩擦轮目标角速度，rad/s。
-#define SENTRY_FRICTION_FF_GAIN 1.0f // 摩擦轮速度前馈增益，电流/(rad/s)。
-#define SENTRY_FRICTION_FF_LIMIT 3000.0f // 摩擦轮速度前馈电流限幅。
+#define SENTRY_FRICTION_KP        40.0f  // 摩擦轮速度环比例增益（τ≈31 ms < 45 ms 射频间隔，实测辨识 J≈1.24）。
+#define SENTRY_FRICTION_KI        80.0f  // 摩擦轮速度环积分增益（连发快速补足稳态跌落、停火 <0.7 s 回落 700）。
+#define SENTRY_FRICTION_CURRENT_MAX 10000.0f // 摩擦轮输出限幅（防高 kp 启转电流冲击 24V 总线）。
+#define SENTRY_FRICTION_FF_GAIN   0.08f  // 摩擦轮实测空载速度前馈增益，电流/(rad/s)（700 rad/s 空载约 56）。
+#define SENTRY_FRICTION_FF_LIMIT  3000.0f // 摩擦轮速度前馈电流限幅。
 #define SENTRY_FRICTION_BRAKE_CURRENT_MAX 2500.0f // 停火主动刹车电流上限，防再生反灌冲击引发云台复位。
-#define SENTRY_FRICTION_FIRE_LOAD_FF 1000.0f // FIRE_ON 供弹持续负载前馈电流。
+#define SENTRY_FRICTION_FIRE_LOAD_FF      0.0f    // 供弹持续负载前馈（默认 0 防发间空载飙高，Watch 可在线调）。
+#define SENTRY_FRICTION_MAX_IOUT          550.0f  // 摩擦轮积分限幅（连发补足负载，空载抬升 <= 550/40 ≈ 13 rad/s）。
+#define SENTRY_FRICTION_I_SEP_LOW         50.0f   // 摩擦轮全速积分误差上限，rad/s。
+#define SENTRY_FRICTION_I_SEP_HIGH        120.0f  // 摩擦轮停止积分误差下限，rad/s（消除启转阶段积分饱和超调）。
+#define SENTRY_FRICTION_READY_ENTER_MIN   0.92f   // 启动放行下限比例（双轮各自 >= 92%）。
+#define SENTRY_FRICTION_READY_ENTER_MAX   1.03f   // 启动放行上限比例（双轮各自 <= 103%）。
+#define SENTRY_FRICTION_READY_ENTER_DIFF  30.0f   // 启动放行双轮最大差速，rad/s。
+#define SENTRY_FRICTION_READY_HOLD_MIN    0.88f   // 连发中维持下限比例（滞回防单发掉速断流）。
+#define SENTRY_FRICTION_READY_HOLD_MAX    1.05f   // 连发中维持上限比例。
+#define SENTRY_FRICTION_READY_HOLD_DIFF   45.0f   // 连发中双轮最大差速，rad/s。
+#define SENTRY_FRICTION_STOP_DELAY_TICKS  40U     // 停火后摩擦轮延时关停周期数（200 Hz 下 40 = 200 ms）。
 #define SENTRY_FRICTION_IMPACT_DROP_THRESHOLD 4.0f // 5 ms 内转速突降检测阈值，rad/s。
-#define SENTRY_FRICTION_IMPACT_GAIN 40.0f // 掉速冲击补偿增益，电流/(rad/s)。
+#define SENTRY_FRICTION_IMPACT_GAIN 50.0f // 掉速冲击补偿增益，电流/(rad/s)。
 #define SENTRY_FRICTION_IMPACT_LIMIT 3000.0f // 掉速冲击补偿电流限幅。
-#define SENTRY_FRICTION_IMPACT_DECAY 0.80f // 每个 200 Hz 控制周期的补偿衰减系数。
+#define SENTRY_FRICTION_IMPACT_DECAY 0.65f // 每个 200 Hz 控制周期的补偿衰减系数（快收防回弹超调）。
 
 /** 云台接收指令的控制方式。 */
 typedef enum {
