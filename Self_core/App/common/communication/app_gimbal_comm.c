@@ -71,6 +71,8 @@ static void on_speed_no_shoot(uint32_t std_id, uint8_t *data, uint8_t len)
         return;
     }
     s_rx.speed_no_shoot = cmd;
+    /* 0x121/0x125 共用增量速度目标，只保留最后收到的有效帧。 */
+    s_updated_mask &= (uint8_t)~APP_GIMBAL_COMM_UPDATE_SPEED_SHOOT;
     s_updated_mask |= APP_GIMBAL_COMM_UPDATE_SPEED_NO_SHOOT;
 }
 
@@ -103,6 +105,7 @@ static void on_speed_shoot(uint32_t std_id, uint8_t *data, uint8_t len)
         return;
     }
     s_rx.speed_shoot = cmd;
+    s_updated_mask &= (uint8_t)~APP_GIMBAL_COMM_UPDATE_SPEED_NO_SHOOT;
     s_updated_mask |= APP_GIMBAL_COMM_UPDATE_SPEED_SHOOT;
 }
 

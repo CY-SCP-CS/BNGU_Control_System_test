@@ -641,11 +641,18 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
             s_command_state.scan.is_active = 0U;
         }
         gimbal_apply_can_cmd(&can_rx, updated_mask);
-        if (SENTRY_GIMBAL_SCAN_ENABLE && !SENTRY_YAW_ID_ENABLE
-            && (!s_command_state.can.pose_is_valid
-                || (uint32_t)(bsp_tim_get_tick_ms() - s_command_state.can.pose_tick_ms)
-                    >= SENTRY_GIMBAL_CAN_POSE_TIMEOUT_MS)) {
-            gimbal_scan_update();
+        if (!s_command_state.can.pose_is_valid
+            || (uint32_t)(bsp_tim_get_tick_ms() - s_command_state.can.pose_tick_ms)
+                >= SENTRY_GIMBAL_CAN_POSE_TIMEOUT_MS) {
+            if (!s_command_state.can.fire_override
+                && s_command_state.data.fire == APP_SENTRY_FIRE_ON) {
+                /* 上位机姿态超时前若正在连发，强制停拨弹并维持摩擦轮预转；
+                 * 不从 FIRE_OFF 切入 FIRE_FIR，避免无小电脑上电巡扫时误转摩擦轮。 */
+                s_command_state.data.fire = APP_SENTRY_FIRE_FIR;
+            }
+            if (SENTRY_GIMBAL_SCAN_ENABLE && !SENTRY_YAW_ID_ENABLE) {
+                gimbal_scan_update();
+            }
         }
         return;
     }
@@ -740,9 +747,15 @@ static void gimbal_apply_can_cmd(const app_gimbal_comm_rx_t *rx,
         s_command_state.yaw_tar_angle = lib_rad_norm(rx->angle_shoot.yaw_abs);
         s_command_state.pitch_tar_angle = rx->angle_shoot.pitch_abs;
     }
-    if (!s_command_state.can.fire_override
-        && (updated_mask & APP_GIMBAL_COMM_UPDATE_ANGLE_SHOOT)) {
-        s_command_state.data.fire = APP_SENTRY_FIRE_ON;
+    if (!s_command_state.can.fire_override) {
+        if (updated_mask & (APP_GIMBAL_COMM_UPDATE_ANGLE_SHOOT
+                            | APP_GIMBAL_COMM_UPDATE_SPEED_SHOOT)) {
+            s_command_state.data.fire = APP_SENTRY_FIRE_ON;
+        } else if (updated_mask & (APP_GIMBAL_COMM_UPDATE_ANGLE_NO_SHOOT
+                                   | APP_GIMBAL_COMM_UPDATE_SPEED_NO_SHOOT)) {
+            /* 视觉切回不开火帧时立即停拨弹，保持摩擦轮预转以便下一次秒开火。 */
+            s_command_state.data.fire = APP_SENTRY_FIRE_FIR;
+        }
     }
     if (updated_mask & APP_GIMBAL_COMM_UPDATE_SHOOT) {
         /* 显式发射指令保持有效，直到再次收到 0x129 或退出当前 CAN 模式。 */
