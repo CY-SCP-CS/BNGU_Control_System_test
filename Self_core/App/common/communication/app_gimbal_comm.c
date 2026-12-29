@@ -361,7 +361,7 @@ void app_gimbal_comm_quat_tx(int16_t q0, int16_t q1,
 /* ============================ Armored ========================== */
 
 static uint8_t s_armored_cmd_frame[8];
-static volatile uint8_t s_armored_cmd_received;
+uint8_t s_armored_cmd_received;
 
 #if CURRENT_BOARD == BOARD_GIMBAL
 static void on_armored_cmd(uint32_t id, uint8_t *data, uint8_t len)
@@ -485,7 +485,11 @@ static void on_armored_feedback(uint32_t id, uint8_t *data, uint8_t len)
 typedef struct {
     uint8_t data[8];
     uint8_t received;
+    uint32_t last_rx_tick;
 } armored_cmd_cache_t;
+
+/* 0x154 每 20 ms 发送一次，超时清除辅助机构命令。 */
+#define ARMORED_AUX_CMD_TIMEOUT_MS 60U
 
 static armored_cmd_cache_t s_extension_rx;
 static armored_cmd_cache_t s_lift_rx;
@@ -538,18 +542,21 @@ static void on_armored_mechanism_cmd(uint32_t id, uint8_t *data, uint8_t len)
         return;
     }
     memcpy(cache->data, data, sizeof(cache->data));
+    cache->last_rx_tick = HAL_GetTick();
     cache->received = 1U;
 }
 #endif
 
-static uint8_t armored_read_snapshot(const armored_cmd_cache_t *cache, uint8_t data[8])
+static uint8_t armored_read_snapshot(const armored_cmd_cache_t *cache, uint8_t data[8],
+                                     uint32_t timeout_ms)
 {
     const uint32_t irq_state = __get_PRIMASK();
     __disable_irq();
     memcpy(data, cache->data, sizeof(cache->data));
     const uint8_t received = cache->received;
+    const uint32_t last_rx_tick = cache->last_rx_tick;
     __set_PRIMASK(irq_state);
-    return received;
+    return received && (timeout_ms == 0U || HAL_GetTick() - last_rx_tick < timeout_ms);
 }
 
 static uint8_t armored_gantry_tx(uint32_t id, Armored_gantry_mode_t mode,
@@ -603,7 +610,7 @@ uint8_t app_gimbal_armored_extension_cmd_rx(Armored_extension_cmd_t *out)
     }
     *out = (Armored_extension_cmd_t){0};
     uint8_t data[8];
-    if (!armored_read_snapshot(&s_extension_rx, data)) {
+    if (!armored_read_snapshot(&s_extension_rx, data, 0U)) {
         return 0U;
     }
     out->mode = (Armored_gantry_mode_t)data[0];
@@ -624,7 +631,7 @@ uint8_t app_gimbal_armored_lift_cmd_rx(Armored_lift_cmd_t *out)
     }
     *out = (Armored_lift_cmd_t){0};
     uint8_t data[8];
-    if (!armored_read_snapshot(&s_lift_rx, data)) {
+    if (!armored_read_snapshot(&s_lift_rx, data, 0U)) {
         return 0U;
     }
     out->mode = (Armored_gantry_mode_t)data[0];
@@ -662,7 +669,7 @@ uint8_t app_gimbal_armored_aux_cmd_rx(Armored_aux_cmd_t *out)
     }
     *out = (Armored_aux_cmd_t){0};
     uint8_t data[8];
-    if (!armored_read_snapshot(&s_aux_rx, data)) {
+    if (!armored_read_snapshot(&s_aux_rx, data, ARMORED_AUX_CMD_TIMEOUT_MS)) {
         return 0U;
     }
     out->feeder_enable = data[6];

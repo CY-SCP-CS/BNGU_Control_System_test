@@ -13,7 +13,7 @@
 // ─── 默认通道数及缓冲区大小 ─────────────────────────
 
 #define DRV_VOFA_CHANNEL_COUNT  9U
-#define DRV_VOFA_MAX_CHANNEL_COUNT 16U
+#define DRV_VOFA_MAX_CHANNEL_COUNT 19U
 #define DRV_VOFA_TAIL_SIZE      4U
 #define DRV_VOFA_DATA_SIZE      (DRV_VOFA_CHANNEL_COUNT * sizeof(float))
 #define DRV_VOFA_FRAME_SIZE     (DRV_VOFA_DATA_SIZE + DRV_VOFA_TAIL_SIZE)
@@ -37,7 +37,7 @@ typedef enum {
 drv_vofa_status_t drv_vofa_pack(const float data[DRV_VOFA_CHANNEL_COUNT],
                                 uint8_t frame[DRV_VOFA_FRAME_SIZE]);
 
-/** 按指定通道数打包；channel_count 范围为 1 到 DRV_VOFA_CHANNEL_COUNT。
+/** 按指定通道数打包；channel_count 范围为 1 到 DRV_VOFA_MAX_CHANNEL_COUNT。
  *  frame 至少需要 channel_count * sizeof(float) + DRV_VOFA_TAIL_SIZE 字节。 */
 drv_vofa_status_t drv_vofa_pack_channels(const float *data, size_t channel_count, uint8_t *frame);
 

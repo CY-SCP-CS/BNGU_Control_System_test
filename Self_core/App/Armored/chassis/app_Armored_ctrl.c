@@ -168,7 +168,7 @@ typedef struct {
 } armored_ctrl_t;
 
 static armored_ctrl_t s_ctrl; //总状态机实例
-static armored_cmd_t s_cmd;   //接收键盘映射的底盘命令意图
+armored_cmd_t s_cmd;   //接收键盘映射的底盘命令意图
 static drv_imu_t *s_imu;
 static float s_imu_elapsed_s;
 static uint8_t s_imu_ready;

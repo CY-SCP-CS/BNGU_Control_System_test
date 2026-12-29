@@ -58,6 +58,7 @@ bool app_armored_gimbal_tick_1khz(void);
 
 /**
  * 单轴接口只发送本轴电流。返回值仅表示提交状态，不能判断输入是否有效或电调是否收到。
+ * Pitch 常规电流只保留最新值，在有效反馈回调后定时 100 μs 提交 CAN2，停止时立即提交零电流。
  * 角速度按 4 ms 积分为位置目标。首次使能、停止后或切换坐标系时从实测角起步，
  * 同坐标系下零速保持上次限位后的目标。未收到本轴首帧或输入非有限时只停本轴。
  */
@@ -92,13 +93,13 @@ uint8_t gimbal_yaw_ctrl_world_angle(float yaw_deg);
 /**
  * @brief Pitch 目标变化速率 (°/s)，低头为正。
  * @note 最大 3500 count/s，接近目标方向的机械限位时按剩余行程减速。
- * @return CAN2 电流帧提交成功返回 0，提交失败返回 1。
+ * @return 电流缓存成功返回 0，停止时返回零电流提交状态。
  */
 uint8_t gimbal_pitch_ctrl_rate(float pitch_rate_dps);
 
 /**
  * @brief 相对机械中心的 Pitch 目标角 (°)，低头为正。
- * @return CAN2 电流帧提交成功返回 0，提交失败返回 1。
+ * @return 电流缓存成功返回 0，停止时返回零电流提交状态。
  */
 uint8_t gimbal_pitch_ctrl_angle(float pitch_deg);
 
@@ -118,7 +119,7 @@ uint8_t gimbal_pitch_stop(void);
  * @brief 将目标角速度按 4 ms 积分为目标位置，执行限位、Yaw 双环和 Pitch PD 加重力前馈，发送 CAN2 电流。
  * @param yaw_rate_dps Yaw 目标变化速率，编码器读数增大为正，单位 °/s。
  * @param pitch_rate_dps Pitch 目标变化速率，低头为正，单位 °/s。
- * @return 两轴 CAN 均接受提交返回 0，任一提交失败返回 1，不代表输入有效或电调已收到。
+ * @return 两轴均接受指令返回 0，任一提交失败返回 1，不代表输入有效或电调已收到。
  * @note 首次使能或停止后从实测位置起步。与角度接口共用目标和 PID，零速保持上次目标。
  *       两种控制接口均按轴等待初始化后的首帧，未就绪的轴发送零电流。
  *       任一参数或换算结果非有限时调用 gimbal_stop()，返回该次发送状态。
@@ -129,7 +130,7 @@ uint8_t gimbal_ctrl_rate(float yaw_rate_dps, float pitch_rate_dps);
  * @brief 直接指定相对机械中心的角度，执行限位、Yaw 双环和 Pitch PD 加重力前馈，发送 CAN2 电流。
  * @param yaw_deg Yaw 目标角度，编码器读数增大为正，单位 °。
  * @param pitch_deg Pitch 目标角度，低头为正，单位 °。
- * @return 两轴电流帧均提交成功返回 0，任一提交失败返回 1。
+ * @return 两轴均接受指令返回 0，任一提交失败返回 1。
  * @note 首帧和异常输入处理同 gimbal_ctrl_rate()。
  *       (0, 0) 指令请求回到机械中心，不执行启动回中流程。
  */
