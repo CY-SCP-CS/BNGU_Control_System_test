@@ -85,6 +85,11 @@ typedef struct {
 #define SENTRY_GIMBAL_PITCH_JOINT_MIN   (-35.0f * LIB_PI / 180.0f) // 相对编码器机械零位的关节下限，rad。
 #define SENTRY_GIMBAL_PITCH_JOINT_MAX   (25.0f * LIB_PI / 180.0f)  // 相对编码器机械零位的关节上限，rad。
 #define SENTRY_GIMBAL_PITCH_SOFT_ZONE   (5.0f * LIB_PI / 180.0f)   // pitch 软限位减速区，rad。
+#define SENTRY_GIMBAL_PITCH_SPEED_LPF_HZ 25.0f // pitch 速度低通截止频率，Hz（与 PID 内部 25 Hz 共同抑制 50~100 Hz 噪点）。
+#define SENTRY_PITCH_FF_FIRE_MUTE_MS     150U  // 开火及停火余震期间屏蔽 pitch 加速度前馈时长，ms。
+#define SENTRY_GIMBAL_I_DEADBAND_RAD     (0.12f * LIB_PI / 180.0f) // 云台积分微死区，rad（防 ±0.12° 粘滑微震）。
+#define SENTRY_GIMBAL_I_SEP_LOW_RAD      (1.0f  * LIB_PI / 180.0f) // 云台全速积分误差上限，rad。
+#define SENTRY_GIMBAL_I_SEP_HIGH_RAD     (3.0f  * LIB_PI / 180.0f) // 云台停止积分误差下限，rad。
 #define SENTRY_GIMBAL_YAW_TAR_SPEED_MAX 5.0f // yaw 最大目标角速度，rad/s。
 #define SENTRY_GIMBAL_PITCH_TAR_SPEED_MAX 5.0f // pitch 最大目标角速度，rad/s。
 

@@ -5,6 +5,7 @@
 #include "lib_pid.h"
 
 #include "lib_math.h"
+#include <math.h>
 #include <string.h>
 
 static float pid_abs(float value)
@@ -40,9 +41,22 @@ static float pid_apply(lib_pid_t *pid, float error, float p_term,
         return pid->out;
     }
 
+    float abs_err = pid_abs(error);
+    float i_scale = 1.0f;
+
+    if (pid->i_deadband > 0.0f && abs_err < pid->i_deadband) {
+        i_scale = 0.0f;
+    } else if (pid->i_sep_high > pid->i_sep_low && pid->i_sep_high > 0.0f) {
+        if (abs_err >= pid->i_sep_high) {
+            i_scale = 0.0f;
+        } else if (abs_err > pid->i_sep_low) {
+            i_scale = (pid->i_sep_high - abs_err) / (pid->i_sep_high - pid->i_sep_low);
+        }
+    }
+
     i_term_prev = pid_clamp_symmetric(pid->ki * pid->integral, pid->max_iout);
     integral_prev = i_term_prev / pid->ki;
-    integral_next = integral_prev + error * dt;
+    integral_next = integral_prev + i_scale * error * dt;
     i_term_next = pid_clamp_symmetric(pid->ki * integral_next, pid->max_iout);
     integral_next = i_term_next / pid->ki;
     output_raw = base_output + i_term_next;
@@ -178,6 +192,18 @@ void lib_pid_set_2dof_weight(lib_pid_t *pid, float weight_p, float weight_d)
     }
     pid->weight_p = lib_clamp(weight_p, 0.0f, 1.0f);
     pid->weight_d = lib_clamp(weight_d, 0.0f, 1.0f);
+}
+
+void lib_pid_set_integral_separation(lib_pid_t *pid, float i_deadband,
+                                     float i_sep_low, float i_sep_high)
+{
+    if (!pid) {
+        return;
+    }
+    pid->i_deadband = (isfinite(i_deadband) && i_deadband > 0.0f) ? i_deadband : 0.0f;
+    pid->i_sep_low = (isfinite(i_sep_low) && i_sep_low > 0.0f) ? i_sep_low : 0.0f;
+    pid->i_sep_high = (isfinite(i_sep_high) && i_sep_high > pid->i_sep_low)
+        ? i_sep_high : pid->i_sep_low;
 }
 
 float lib_pid_2dof_calc(lib_pid_t *pid, float target, float measure, float dt)

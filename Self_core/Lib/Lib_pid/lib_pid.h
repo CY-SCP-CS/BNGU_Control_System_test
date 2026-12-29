@@ -29,6 +29,9 @@ typedef struct {
     float weight_p;    // 二自由度 P 项设定值权重，1 表示标准 PID。
     float weight_d;    // 二自由度 D 项设定值权重，1 表示标准 PID。
     lib_lpf_t speed_lpf;// 位置环微分项使用的速度低通滤波器。
+    float i_sep_low;    // 积分分离下阈值：|err| <= i_sep_low 时全速积分，0 表示禁用。
+    float i_sep_high;   // 积分分离上阈值：|err| >= i_sep_high 时停止累加（须 > i_sep_low）。
+    float i_deadband;   // 积分微死区：|err| < i_deadband 时冻结积分，防粘滑微震。
 } lib_pid_t;
 
 /**
@@ -100,6 +103,16 @@ float lib_pid_pos_calc(lib_pid_t *pid, float target, float measure,
  * @param  weight_d D 项设定值权重，范围 0~1；1 为标准 PID。
  */
 void lib_pid_set_2dof_weight(lib_pid_t *pid, float weight_p, float weight_d);
+
+/**
+ * @brief  配置梯形积分分离与积分微死区；默认全 0 表示禁用，保持原全局积分行为。
+ * @param  pid        PID 状态。
+ * @param  i_deadband 积分微死区：|err| < i_deadband 时冻结积分，<= 0 禁用。
+ * @param  i_sep_low  全速积分误差上限，<= 0 按 0 处理。
+ * @param  i_sep_high 停止积分误差下限；须大于 i_sep_low 才启用积分分离。
+ */
+void lib_pid_set_integral_separation(lib_pid_t *pid, float i_deadband,
+                                     float i_sep_low, float i_sep_high);
 
 /**
  * @brief  计算微分先行 PID；微分项对测量值求导，以减小目标跳变冲击。

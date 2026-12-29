@@ -56,9 +56,10 @@ static app_sentry_gimbal_pitch_ff_t s_pitch_ff = {
     .bias_lpf = {.cutoff_hz = 0.3f},
     .dynamic_lpf = {.cutoff_hz = 25.0f},
     .deadband = 0.05f,
-    .gain = 1000.0f,
+    .gain = 0.0f,
     .limit = 1200.0f,
 };
+static uint16_t s_pitch_ff_mute_ms;
 static app_sentry_gimbal_command_state_t s_command_state;
 static app_sentry_gimbal_chassis_state_t s_chassis_state = {
     .input_source = APP_GIMBAL_INPUT_CAN,
@@ -515,12 +516,21 @@ static void on_chassis_omega_feedback(uint32_t std_id, uint8_t *data,
 static void pid_init_all(void)
 {
     s_pitch_ff.current = 0.0f;
-    lib_pid_init(&s_pid_yaw_large, 35000.0f, 2000.0f, 7300.0f, 0.0f, 0.0f,
-                 0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
-    lib_pid_init(&s_pid_yaw_small, 32000.0f, 2100.0f, 2100.0f, 0.0f, 0.0f,
-                 0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 1000.0f);
-    lib_pid_init(&s_pid_pitch, 35000.0f, 6000.0f, 800.0f, 5000.0f, 0.0f,
-                 5000.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 3000.0f);
+    /* 双 Yaw 启用梯形积分分离 + 微死区后放开积分破静摩擦（T3 可在 ki=6000~12000, max_iout=2500~3500 细调）。 */
+    lib_pid_init(&s_pid_yaw_large, 35000.0f, 6000.0f, 7300.0f, 0.0f, 0.0f,
+                 0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 2500.0f);
+    lib_pid_set_integral_separation(&s_pid_yaw_large, SENTRY_GIMBAL_I_DEADBAND_RAD,
+                                    SENTRY_GIMBAL_I_SEP_LOW_RAD, SENTRY_GIMBAL_I_SEP_HIGH_RAD);
+    lib_pid_init(&s_pid_yaw_small, 32000.0f, 6000.0f, 2100.0f, 0.0f, 0.0f,
+                 0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 2500.0f);
+    lib_pid_set_integral_separation(&s_pid_yaw_small, SENTRY_GIMBAL_I_DEADBAND_RAD,
+                                    SENTRY_GIMBAL_I_SEP_LOW_RAD, SENTRY_GIMBAL_I_SEP_HIGH_RAD);
+    /* 留足稳定裕度：kp=30000, kd=1050 远离 40 Hz 自激边界，kff_g=4200 对齐水平 0° 实测悬停电流。 */
+    lib_pid_init(&s_pid_pitch, 30000.0f, 8000.0f, 1050.0f, 4200.0f, 0.0f,
+                 6000.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 3000.0f);
+    lib_pid_set_integral_separation(&s_pid_pitch, SENTRY_GIMBAL_I_DEADBAND_RAD,
+                                    SENTRY_GIMBAL_I_SEP_LOW_RAD, SENTRY_GIMBAL_I_SEP_HIGH_RAD);
+    lib_lpf_init(&s_pid_pitch.speed_lpf, 25.0f);
     //kp26000.0f ki1000.0f kd900.0f kff_g3800.0f max_ff_g5000.0f
     /* 拨弹轮前馈增益为 1，电流指令限幅为 ±3000。 */
     lib_pid_init(&s_pid_disc, 85.0f, 150.0f, 0.0f, 1.0f, 0.0f,
@@ -536,7 +546,7 @@ static void pid_init_all(void)
 
     lib_lpf_init(&s_sampling.yaw_rate_lpf, 25.0f);
     lib_lpf_init(&s_yaw_small_rate_lpf,25.0f);
-    lib_lpf_init(&s_motor_state.pitch_speed_lpf, 25.0f);
+    lib_lpf_init(&s_motor_state.pitch_speed_lpf, SENTRY_GIMBAL_PITCH_SPEED_LPF_HZ);
     lib_lpf_init(&s_pitch_ff.bias_lpf, s_pitch_ff.bias_lpf.cutoff_hz);
     lib_lpf_init(&s_pitch_ff.dynamic_lpf, s_pitch_ff.dynamic_lpf.cutoff_hz);
 }
@@ -574,6 +584,7 @@ static void gimbal_reset(void)
     s_pitch_ff.dynamic_lpf.initialized = 0U;
     s_pitch_ff.dynamic_lpf.out = 0.0f;
     s_pitch_ff.current = 0.0f;
+    s_pitch_ff_mute_ms = 0U;
     s_startup.is_settling = 0U;
     s_command_state.can.fire_override = 0U;
     s_command_state.can.pose_is_valid = 0U;
@@ -581,7 +592,7 @@ static void gimbal_reset(void)
     yaw_control_reset();
     pitch_pid_reset();
     lib_lpf_init(&s_sampling.yaw_rate_lpf, 25.0f);
-    lib_lpf_init(&s_motor_state.pitch_speed_lpf, 25.0f);
+    lib_lpf_init(&s_motor_state.pitch_speed_lpf, SENTRY_GIMBAL_PITCH_SPEED_LPF_HZ);
     launcher_reset();
 }
 static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
@@ -845,9 +856,23 @@ static void imu_fusion(void)
     drv_imu_get_body_gyro(s_sampling.instance, &body_gyro);
     s_pose.yaw_rate = lib_lpf_update(&s_sampling.yaw_rate_lpf, body_gyro.z, 0.001f);
 
+    if (s_command_state.data.fire == APP_SENTRY_FIRE_ON) {
+        s_pitch_ff_mute_ms = SENTRY_PITCH_FF_FIRE_MUTE_MS;
+    } else if (s_pitch_ff_mute_ms > 0U) {
+        s_pitch_ff_mute_ms--;
+    }
+
     drv_imu_real_t body_acc;
     drv_imu_get_body_acc(s_sampling.instance, &body_acc);
     const float acc_y_raw = body_acc.y;
+    if (s_pitch_ff_mute_ms > 0U) {
+        /* 连发及余震期间冻结慢基线并屏蔽前馈，防止枪管后坐力激励 pitch 点头。 */
+        const float acc_bias = s_pitch_ff.bias_lpf.initialized
+            ? s_pitch_ff.bias_lpf.out : acc_y_raw;
+        (void)lib_lpf_update(&s_pitch_ff.dynamic_lpf, acc_y_raw - acc_bias, 0.001f);
+        s_pitch_ff.current = 0.0f;
+        return;
+    }
     const float acc_bias = lib_lpf_update(
         &s_pitch_ff.bias_lpf, acc_y_raw, 0.001f);
     const float acc_dynamic = acc_y_raw - acc_bias;
@@ -1155,18 +1180,23 @@ static void pitch_control(void)
     float pitch_tar_angle;
     float pitch_current;
 
+    const float raw_pitch_tar = s_command_state.pitch_tar_angle;
     s_command_state.pitch_tar_angle = lib_clamp(s_command_state.pitch_tar_angle,
         SENTRY_GIMBAL_PITCH_MIN, SENTRY_GIMBAL_PITCH_MAX);
     /* pitch = 平台倾角 - 编码器角；编码器上限对应 pitch 下限。 */
     pitch_tar_angle = lib_clamp(s_command_state.pitch_tar_angle,
         platform_pitch - SENTRY_GIMBAL_PITCH_JOINT_MAX,
         platform_pitch - SENTRY_GIMBAL_PITCH_JOINT_MIN);
+    /* 目标触及对地或关节限位时关闭速度前馈，防止按住摇杆顶限位把枪管推出边界。 */
+    const float pitch_ff_speed = (pitch_tar_angle != raw_pitch_tar)
+        ? 0.0f : s_command_state.data.pitch_tar_speed;
 
-    /* 位置环输出反向映射到电机电流；重力前馈保持原电机补偿方向。 */
+    /* 位置环输出反向映射到电机电流；重力前馈与目标速度前馈均保持对应方向。 */
     const float gravity_cos = cosf(pitch_cur_angle);
     pitch_current = -lib_pid_pos_calc(
         &s_pid_pitch, pitch_tar_angle, pitch_cur_angle,
-        -gravity_cos, 0.0f, s_motor_state.pitch_cur_speed, 0.001f);
+        -gravity_cos, pitch_ff_speed,
+        s_motor_state.pitch_cur_speed, 0.001f);
 
     /* 在软限位可能清空积分前读取，符号与电机电流一致。 */
     s_pitch_vofa.integral = -s_pid_pitch.ki * s_pid_pitch.integral;
@@ -1479,7 +1509,7 @@ static void gimbal_vofa_send(void)
 #endif
     (void)drv_vofa_port_send_n(review,16U);
     return;
-#elif SENTRY_YAW_ESO_MODE != SENTRY_YAW_ESO_OFF
+#elif SENTRY_YAW_ESO_MODE == SENTRY_YAW_ESO_COMPENSATE
     static uint8_t eso_log_divider;
     if (++eso_log_divider<4U) return; /* 50Hz, same load as normal yaw telemetry. */
     eso_log_divider=0U;
