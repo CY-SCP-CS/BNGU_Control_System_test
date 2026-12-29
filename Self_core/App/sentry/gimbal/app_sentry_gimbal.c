@@ -1650,9 +1650,9 @@ static void gimbal_vofa_send(void)
         SENTRY_GIMBAL_S_YAW_DIR*s_motor_state.current[MOTOR_YAW_S],(float)status};
 #else
 #ifndef SENTRY_GIMBAL_VOFA_MODE
-#define SENTRY_GIMBAL_VOFA_MODE 0
+#define SENTRY_GIMBAL_VOFA_MODE 4
 #endif
-    /* VOFA+ JustFloat，200 Hz。0=Pitch 诊断；1=Pitch+VQF；2=双 Yaw；3=摩擦轮与拨盘（T5 验收）。 */
+    /* VOFA+ JustFloat，200 Hz。0=Pitch 诊断；1=Pitch+VQF；2=双 Yaw；3=摩擦轮；4=综合(Yaw+Pitch+摩擦轮+拨弹盘)。 */
     float data[DRV_VOFA_CHANNEL_COUNT] = {0};
 #if SENTRY_GIMBAL_VOFA_MODE == 1
     data[0] = lib_rad_to_deg(s_command_state.pitch_tar_angle);
@@ -1667,16 +1667,20 @@ static void gimbal_vofa_send(void)
 #elif SENTRY_GIMBAL_VOFA_MODE == 2
     const float small_yaw_rad = SENTRY_GIMBAL_S_YAW_DIR * lib_enc13_relative_rad(
         s_motor_state.feedback[MOTOR_YAW_S].angle, SENTRY_GIMBAL_S_YAW_ZERO);
-    data[0] = lib_rad_to_deg(s_command_state.yaw_tar_angle);
-    data[1] = lib_rad_to_deg(s_pose.euler.yaw);
+    drv_imu_real_t body_acc = {0};
+    if (s_sampling.instance) {
+        drv_imu_get_body_acc(s_sampling.instance, &body_acc);
+    }
+    data[0] = lib_rad_to_deg(s_command_state.yaw_tar_angle);            // I0: 目标对地 Yaw (°)
+    data[1] = lib_rad_to_deg(s_pose.euler.yaw);                         // I1: 实际对地 Yaw (IMU, °)
     data[2] = lib_rad_to_deg(lib_get_shortest_path(
-        s_command_state.yaw_tar_angle, s_pose.euler.yaw));
-    data[3] = lib_rad_to_deg(small_yaw_rad);
-    data[4] = s_pid_yaw_small.ki * s_pid_yaw_small.integral;
-    data[5] = s_pid_yaw_large.ki * s_pid_yaw_large.integral;
-    data[6] = (float)s_motor_state.current[MOTOR_YAW_L];
-    data[7] = (float)s_motor_state.current[MOTOR_YAW_S];
-    data[8] = s_pose.yaw_rate;
+        s_command_state.yaw_tar_angle, s_pose.euler.yaw));              // I2: 小 Yaw 对地误差 (°)
+    data[3] = lib_rad_to_deg(small_yaw_rad);                            // I3: 小 Yaw 相对大 Yaw 关节角 (°)
+    data[4] = s_pid_yaw_large.ki * s_pid_yaw_large.integral;            // I4: 大 Yaw 积分电流
+    data[5] = s_pid_yaw_small.ki * s_pid_yaw_small.integral;            // I5: 小 Yaw 积分电流
+    data[6] = (float)s_motor_state.current[MOTOR_YAW_L];                // I6: 大 Yaw 命令电流
+    data[7] = (float)s_motor_state.current[MOTOR_YAW_S];                // I7: 小 Yaw 命令电流
+    data[8] = body_acc.x;                                               // I8: 横向加速度 body_acc.x (g)
 #elif SENTRY_GIMBAL_VOFA_MODE == 3
     data[0] = (s_command_state.data.fire == APP_SENTRY_FIRE_OFF
                && s_fric_stop_delay_ticks == 0U) ? 0.0f : SENTRY_FRICTION_TAR_SPEED;
@@ -1688,6 +1692,19 @@ static void gimbal_vofa_send(void)
     data[6] = s_pid_fric_r.ki * s_pid_fric_r.integral;
     data[7] = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_DISC].speed);
     data[8] = (float)s_fric_ready;
+#elif SENTRY_GIMBAL_VOFA_MODE == 4
+    const float small_yaw_rad = SENTRY_GIMBAL_S_YAW_DIR * lib_enc13_relative_rad(
+        s_motor_state.feedback[MOTOR_YAW_S].angle, SENTRY_GIMBAL_S_YAW_ZERO);
+    data[0] = lib_rad_to_deg(s_command_state.yaw_tar_angle);            // I0: Yaw 目标角 (°)
+    data[1] = lib_rad_to_deg(s_pose.euler.yaw);                         // I1: Yaw 实际角 (IMU, °)
+    data[2] = lib_rad_to_deg(small_yaw_rad);                            // I2: 小 Yaw 相对大 Yaw 关节角 (°)
+    data[3] = lib_rad_to_deg(s_command_state.pitch_tar_angle);          // I3: Pitch 目标角 (°)
+    data[4] = lib_rad_to_deg(s_pose.euler.pitch);                       // I4: Pitch 实际角 (°)
+    data[5] = (s_command_state.data.fire == APP_SENTRY_FIRE_OFF
+               && s_fric_stop_delay_ticks == 0U) ? 0.0f : SENTRY_FRICTION_TAR_SPEED; // I5: 摩擦轮目标转速 (rad/s)
+    data[6] = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_L].speed);   // I6: 左摩擦轮转速 (rad/s)
+    data[7] = -lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_R].speed);  // I7: 右摩擦轮转速 (rad/s)
+    data[8] = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_DISC].speed);     // I8: 拨弹盘转速 (rad/s)
 #else
     const float pitch = s_pose.euler.pitch;
     data[0] = lib_rad_to_deg(s_command_state.pitch_tar_angle); // 关节限幅前的目标
