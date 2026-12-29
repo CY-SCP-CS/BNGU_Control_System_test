@@ -16,7 +16,7 @@
 | `0x151` | 云台 → 底盘 | 相对 Yaw 角度、角速度、就绪标志 | 最新快照 |
 | `0x152` | 底盘 → 云台 | 伸缩停止、速度或平滑定位 | 最新快照 |
 | `0x153` | 底盘 → 云台 | 升降停止、速度或直接定位 | 最新快照 |
-| `0x154` | 底盘 → 云台 | 双路舵机脉宽 | 最新快照 |
+| `0x154` | 底盘 → 云台 | 双路舵机脉宽、拨盘及加速轮使能 | 最新快照，每 20 ms 发送 |
 | `0x161` | 云台 → 小电脑 | 车体 IMU 的 Yaw、Pitch、Roll，有效标志和序号 | 250 Hz |
 | `0x163` | 云台 → 小电脑 | 云台对地 Yaw 和机械 Pitch | 就绪时 250 Hz |
 | `0x165` | 小电脑 → 底盘、云台 | 两轴角度增量和底盘角速度 | 两板独立消费最新帧 |
@@ -89,17 +89,22 @@
 
 > `01 00 00 00 00 00 00 00` 是 RATE 零速保持。`00 00 00 00 00 00 00 00` 是 STOP。两者对悬载的效果不同。
 
-## 4. 0x154 · 底盘 → 云台双路舵机
+## 4. 0x154 · 底盘 → 云台辅助机构命令
 
 | 字节 | 类型 | 字段 | 解释 |
 |---|---|---|---|
-| B0 | u8 | `enable` | 0 跳过 PWM 更新，1 同时更新两路 |
+| B0 | u8 | `servo_enable` | 0 保持原脉宽，1 同时更新两路，仅控制舵机 |
 | B1 | — | 预留 | 置零 |
 | B2～3 | u16 | `pulse1_us` | 通道 1，500～1500 μs |
 | B4～5 | u16 | `pulse2_us` | 通道 2，500～1500 μs |
-| B6～7 | — | 预留 | 置零 |
+| B6 | u8 | `feeder_enable` | 0 关闭，1 请求持续使能拨盘 |
+| B7 | u8 | `friction_enable` | 0 关闭，1 请求使能加速轮 |
 
-使能时任一路越界都会拒绝整帧。禁用时忽略脉宽，MCU 发送全零帧。总控应跳过驱动调用，保持原脉宽。向驱动写两个零会被钳到下限。遥控映射中 S2 中档两路均为 500 μs，下档均为 1500 μs，上档保持原脉宽并请求整车停止。
+三个使能字段独立。B0 为 0 时发送端将 B2～5 置零，接收端忽略脉宽，仍解析 B6 和 B7。任一使能值超过 1，或 B0 为 1 时任一路脉宽越界，发送端拒绝提交，接收端丢弃整帧并保留上一份有效快照。快照无超时检查。
+
+S2 上挡请求停止。S1 上挡时，S2 中挡更新两路脉宽为 500、800 μs，下挡为 1300、1500 μs。S1 中、下挡时保持舵机原脉宽，S2 中挡请求加速轮使能，下挡同时请求拨盘和加速轮使能。
+
+云台总控在全局停止时清零当前辅助机构命令。B6、B7 暂时只进入命令层，未接入电机执行逻辑。
 
 ## 5. 小电脑对接
 
@@ -178,7 +183,9 @@ assert (yaw_rad, pitch_rad) == (0.25, -0.125)
 | `0x153` | `02 00 00 00 F0 49 02 00` | 升降定位 150000 count |
 | `0x153` | `00 00 00 00 00 00 00 00` | 升降停止，零电流 |
 | `0x154` | `01 00 F4 01 DC 05 00 00` | 更新两路脉宽为 500 和 1500 μs |
-| `0x154` | `00 00 00 00 00 00 00 00` | 保持原脉宽 |
+| `0x154` | `00 00 00 00 00 00 00 01` | 保持原脉宽，仅请求加速轮使能 |
+| `0x154` | `00 00 00 00 00 00 01 01` | 保持原脉宽，同时请求拨盘与加速轮使能 |
+| `0x154` | `00 00 00 00 00 00 00 00` | 保持原脉宽，两个使能请求均关闭 |
 | `0x161` | `E8 03 0C FE FA 00 01 2A` | 车体 Yaw +1 rad、Pitch −0.5 rad、Roll +0.25 rad，有效，序号 42 |
 | `0x161` | `00 00 00 00 00 00 00 2B` | 姿态无效，序号 43 |
 | `0x163` | `00 00 80 3E 00 00 00 BE` | 对地 Yaw +0.25 rad，机械 Pitch −0.125 rad |
@@ -194,7 +201,7 @@ assert (yaw_rad, pitch_rad) == (0.25, -0.125)
 | 0x151 | `Armored_gimbal_feedback_t` | `app_gimbal_armored_feedback_tx` | `app_chassis_armored_gimbal_feedback_rx` |
 | 0x152 | `Armored_extension_cmd_t` | `app_chassis_armored_extension_cmd_tx` | `app_gimbal_armored_extension_cmd_rx` |
 | 0x153 | `Armored_lift_cmd_t` | `app_chassis_armored_lift_cmd_tx` | `app_gimbal_armored_lift_cmd_rx` |
-| 0x154 | `Armored_servo_cmd_t` | `app_chassis_armored_servo_cmd_tx` | `app_gimbal_armored_servo_cmd_rx` |
+| 0x154 | `Armored_aux_cmd_t` | `app_chassis_armored_aux_cmd_tx` | `app_gimbal_armored_aux_cmd_rx` |
 | 0x161 | `Armored_pc_attitude_t` | `app_gimbal_armored_pc_attitude_tx` | 小电脑解析 |
 | 0x163 | `Armored_pc_feedback_t` | `app_gimbal_armored_pc_feedback_tx` | 小电脑解析 |
 | 0x165 | `Armored_pc_cmd_t` | 小电脑发送 | `app_armored_pc_cmd_take` |

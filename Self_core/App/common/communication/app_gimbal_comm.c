@@ -489,7 +489,7 @@ typedef struct {
 
 static armored_cmd_cache_t s_extension_rx;
 static armored_cmd_cache_t s_lift_rx;
-static armored_cmd_cache_t s_servo_rx;
+static armored_cmd_cache_t s_aux_rx;
 
 static uint16_t armored_read_u16(const uint8_t *p)
 {
@@ -526,12 +526,13 @@ static void on_armored_mechanism_cmd(uint32_t id, uint8_t *data, uint8_t len)
         }
         cache = id == ARMORED_CAN_ID_EXTENSION_CMD ? &s_extension_rx : &s_lift_rx;
         break;
-    case ARMORED_CAN_ID_SERVO_CMD:
-        if (data[0] > 1U || (data[0] && (!armored_pulse_valid(armored_read_u16(data + 2)) ||
-                                         !armored_pulse_valid(armored_read_u16(data + 4))))) {
+    case ARMORED_CAN_ID_AUX_CMD:
+        if (data[0] > 1U || data[6] > 1U || data[7] > 1U) return;
+        if (data[0] && (!armored_pulse_valid(armored_read_u16(data + 2)) ||
+                        !armored_pulse_valid(armored_read_u16(data + 4)))) {
             return;
         }
-        cache = &s_servo_rx;
+        cache = &s_aux_rx;
         break;
     default:
         return;
@@ -635,13 +636,13 @@ uint8_t app_gimbal_armored_lift_cmd_rx(Armored_lift_cmd_t *out)
     return 1U;
 }
 
-uint8_t app_chassis_armored_servo_cmd_tx(const Armored_servo_cmd_t *cmd)
+uint8_t app_chassis_armored_aux_cmd_tx(const Armored_aux_cmd_t *cmd)
 {
-    if (!cmd || cmd->enable > 1U) {
+    if (!cmd || cmd->servo_enable > 1U || cmd->feeder_enable > 1U || cmd->friction_enable > 1U) {
         return 1U;
     }
     uint8_t data[8] = {0};
-    if (cmd->enable) {
+    if (cmd->servo_enable) {
         if (!armored_pulse_valid(cmd->pulse1_us) || !armored_pulse_valid(cmd->pulse2_us)) {
             return 1U;
         }
@@ -649,21 +650,25 @@ uint8_t app_chassis_armored_servo_cmd_tx(const Armored_servo_cmd_t *cmd)
         armored_write_u16(data + 2, cmd->pulse1_us);
         armored_write_u16(data + 4, cmd->pulse2_us);
     }
-    return bsp_can_tx(&hcan1, ARMORED_CAN_ID_SERVO_CMD, data);
+    data[6] = cmd->feeder_enable;
+    data[7] = cmd->friction_enable;
+    return bsp_can_tx(&hcan1, ARMORED_CAN_ID_AUX_CMD, data);
 }
 
-uint8_t app_gimbal_armored_servo_cmd_rx(Armored_servo_cmd_t *out)
+uint8_t app_gimbal_armored_aux_cmd_rx(Armored_aux_cmd_t *out)
 {
     if (!out) {
         return 0U;
     }
-    *out = (Armored_servo_cmd_t){0};
+    *out = (Armored_aux_cmd_t){0};
     uint8_t data[8];
-    if (!armored_read_snapshot(&s_servo_rx, data)) {
+    if (!armored_read_snapshot(&s_aux_rx, data)) {
         return 0U;
     }
+    out->feeder_enable = data[6];
+    out->friction_enable = data[7];
     if (data[0]) {
-        out->enable = 1U;
+        out->servo_enable = 1U;
         out->pulse1_us = armored_read_u16(data + 2);
         out->pulse2_us = armored_read_u16(data + 4);
     }
@@ -690,10 +695,10 @@ void app_armored_comm_init(void)
     bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_GIMBAL_CMD, on_armored_cmd);
     s_extension_rx = (armored_cmd_cache_t){0};
     s_lift_rx = (armored_cmd_cache_t){0};
-    s_servo_rx = (armored_cmd_cache_t){0};
+    s_aux_rx = (armored_cmd_cache_t){0};
     bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_EXTENSION_CMD, on_armored_mechanism_cmd);
     bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_LIFT_CMD, on_armored_mechanism_cmd);
-    bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_SERVO_CMD, on_armored_mechanism_cmd);
+    bsp_can_rx_reg(&hcan1, ARMORED_CAN_ID_AUX_CMD, on_armored_mechanism_cmd);
 #endif
     __set_PRIMASK(irq_state);
 }

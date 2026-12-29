@@ -53,13 +53,18 @@ void armored_keymap_dbus_update(const drv_dbus_data_t *dbus, armored_cmd_t *out)
         return;
     }
 
-    /* 这两项在小电脑模式下也由遥控器控制。 */
-    uint16_t pulse1,pulse2;
-    if (dbus->rc.s2 == DRV_DBUS_SWITCH_MIDDLE){pulse1 = DBUS_SERVO_P1_OPEN_US; pulse2 = DBUS_SERVO_P2_OPEN_US;}
-    else{pulse1 = DBUS_SERVO_P1_CLOSE_US; pulse2 = DBUS_SERVO_P2_CLOSE_US;}
-    out->servo.enable = 1U;
-    out->servo.pulse1_us = pulse1;
-    out->servo.pulse2_us = pulse2;
+    /* S1 上挡独占舵机；中、下挡均由遥控器直接给出机构使能。 */
+    if (dbus->rc.s1 == DRV_DBUS_SWITCH_UP) {
+        const bool open = dbus->rc.s2 == DRV_DBUS_SWITCH_MIDDLE;
+        out->servo.enable = 1U;
+        out->servo.pulse1_us = open ? DBUS_SERVO_P1_OPEN_US : DBUS_SERVO_P1_CLOSE_US;
+        out->servo.pulse2_us = open ? DBUS_SERVO_P2_OPEN_US : DBUS_SERVO_P2_CLOSE_US;
+    } else {
+        out->launcher.friction_enable = 1U;
+        out->launcher.feeder_enable = dbus->rc.s2 == DRV_DBUS_SWITCH_DOWN;
+    }
+
+    /* 左杆在小电脑模式下仍控制底盘平移。 */
     out->chassis.enable = 1U;
     out->chassis.vx = DBUS_CHASSIS_MAX_MPS * linear_stick(dbus->rc.ch[3], DBUS_CHASSIS_DEADZONE);
     out->chassis.vy = -DBUS_CHASSIS_MAX_MPS * linear_stick(dbus->rc.ch[2], DBUS_CHASSIS_DEADZONE);

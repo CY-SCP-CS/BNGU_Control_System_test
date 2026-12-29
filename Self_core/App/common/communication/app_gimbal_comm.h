@@ -180,7 +180,7 @@ void app_gimbal_comm_quat_tx(int16_t q0, int16_t q1, int16_t q2, int16_t q3);
 #define ARMORED_CAN_ID_GIMBAL_FEEDBACK  0x151U  // 云台反馈
 #define ARMORED_CAN_ID_EXTENSION_CMD  0x152U  // 伸缩控制
 #define ARMORED_CAN_ID_LIFT_CMD       0x153U  // 升降控制
-#define ARMORED_CAN_ID_SERVO_CMD      0x154U  // 舵机控制
+#define ARMORED_CAN_ID_AUX_CMD        0x154U  // 舵机、拨盘和加速轮
 #define ARMORED_CAN_ID_PC_ATTITUDE  0x161U  // 云台板 IMU 车体姿态
 #define ARMORED_CAN_ID_PC_FEEDBACK  0x163U  // 云台角度反馈
 #define ARMORED_CAN_ID_PC_CMD       0x165U  // 小电脑控制命令
@@ -313,26 +313,28 @@ uint8_t app_chassis_armored_lift_cmd_tx(const Armored_lift_cmd_t *cmd);
  */
 uint8_t app_gimbal_armored_lift_cmd_rx(Armored_lift_cmd_t *out);
 
-/** 0x154 双路舵机命令。 */
+/** 0x154 辅助机构命令。三个使能均为 0/1，B1 预留置零。 */
 typedef struct {
-    uint8_t enable;       // 0 保持上次脉宽，1 更新两路
-    uint16_t pulse1_us;   // 500～1500 μs
-    uint16_t pulse2_us;
-} Armored_servo_cmd_t;
+    uint8_t servo_enable;    // B0，仅控制是否更新 PWM
+    uint16_t pulse1_us;      // B2～3，500～1500 μs
+    uint16_t pulse2_us;      // B4～5，500～1500 μs
+    uint8_t feeder_enable;   // B6，拨盘使能
+    uint8_t friction_enable; // B7，加速轮使能
+} Armored_aux_cmd_t;
 
 /**
- * @brief 底盘板通过 CAN1 向云台板发送双路舵机命令（0x154）。
- * @param cmd enable 为 1 时两路脉宽均须在 500～1500 μs 内，为 0 时请求保持原脉宽。
+ * @brief 底盘板通过 CAN1 向云台板发送辅助机构命令（0x154）。
+ * @param cmd servo_enable 为 1 时校验两路脉宽，为 0 时忽略脉宽，仍发送 B6、B7。
  * @return 提交成功返回 0，参数无效或提交失败返回 1。
  */
-uint8_t app_chassis_armored_servo_cmd_tx(const Armored_servo_cmd_t *cmd);
+uint8_t app_chassis_armored_aux_cmd_tx(const Armored_aux_cmd_t *cmd);
 
 /**
- * @brief 云台板读取最近一次有效的双路舵机命令（0x154），不检查超时。
- * @param out 接收命令快照。enable 为 0 时应跳过 PWM 更新，保持上次脉宽。
+ * @brief 云台板读取最近一次有效的辅助机构命令（0x154），不检查超时。
+ * @param out 接收命令快照。servo_enable 为 0 时仅跳过 PWM 更新。
  * @return 已收到有效帧返回 1，未收到时清零输出并返回 0，空指针返回 0。
  */
-uint8_t app_gimbal_armored_servo_cmd_rx(Armored_servo_cmd_t *out);
+uint8_t app_gimbal_armored_aux_cmd_rx(Armored_aux_cmd_t *out);
 
 /** 0x165 标准帧，DLC=8。小端 int16_t， [0..1] Yaw 增量、[2..3] Pitch 增量（mrad），
  *  [4..5] 底盘角速度（mrad/s），[6..7] 预留。解包后使用 rad 和 rad/s。 */
