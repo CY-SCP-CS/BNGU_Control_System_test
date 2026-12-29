@@ -38,6 +38,8 @@
 #include <string.h>
 
 volatile app_sentry_gimbal_debug_t app_sentry_gimbal_debug;
+/* 诊断掩码：bit0=L_YAW超时, bit1=S_YAW超时, bit2=PITCH超时, bit3=IMU超时, bit4=NaN, bit5=VQF未就绪, bit6=ESTOP。 */
+volatile uint32_t g_sentry_gimbal_reset_cause;
 volatile app_sentry_gimbal_friction_tune_t g_sentry_friction_tune = {
     .ff_gain = SENTRY_FRICTION_FF_GAIN,
     .ff_limit = SENTRY_FRICTION_FF_LIMIT,
@@ -60,6 +62,7 @@ static app_sentry_gimbal_pitch_ff_t s_pitch_ff = {
     .limit = 1200.0f,
 };
 static uint16_t s_pitch_ff_mute_ms;
+static uint16_t s_vqf_fire_hold_ms;
 static app_sentry_gimbal_command_state_t s_command_state;
 static app_sentry_gimbal_chassis_state_t s_chassis_state = {
     .input_source = APP_GIMBAL_INPUT_CAN,
@@ -281,10 +284,22 @@ void app_gimbal_ahrs_update(float dt)
     if (!s_sampling.instance || !isfinite(dt) || dt <= 0.0f || dt > 0.1f) {
         return;
     }
+    if (s_startup.is_ready && s_command_state.data.fire == APP_SENTRY_FIRE_ON) {
+        s_vqf_fire_hold_ms = SENTRY_VQF_FIRE_HOLD_MS;
+    } else if (s_vqf_fire_hold_ms > 0U) {
+        s_vqf_fire_hold_ms--;
+    }
     s_sampling.ahrs_elapsed_s = fminf(s_sampling.ahrs_elapsed_s + dt, 0.1f);
     has_new_snapshot = drv_imu_port_snapshot_update(s_sampling.instance);
     drv_imu_port_async_start();
     if (has_new_snapshot) {
+        if (s_sampling.instance->algorithm == DRV_IMU_ALGO_VQF) {
+            const float target_tau = (s_vqf_fire_hold_ms > 0U)
+                ? SENTRY_VQF_TAU_ACC_FIRE : SENTRY_VQF_TAU_ACC_NORMAL;
+            if (s_sampling.instance->vqf_config.tau_acc != target_tau) {
+                (void)drv_imu_vqf_set_tau_acc(s_sampling.instance, target_tau);
+            }
+        }
         drv_imu_data_convert(s_sampling.instance);
         drv_imu_update(s_sampling.instance, s_sampling.ahrs_elapsed_s);
         drv_mag_snapshot_t mag;
@@ -313,6 +328,7 @@ void app_sentry_gimbal_ctrl_1khz(void)
         .source = APP_GIMBAL_INPUT_CAN,
     };
     uint8_t feedback_is_ready = 1U;
+    uint32_t timeout_cause = 0U;
     uint32_t now;
     uint32_t pitch_age;
     uint32_t irq_state = __get_PRIMASK();
@@ -327,7 +343,7 @@ void app_sentry_gimbal_ctrl_1khz(void)
             || (uint32_t)(now - s_motor_state.rx_tick_ms[i])
                 >= SENTRY_GIMBAL_FEEDBACK_TIMEOUT_MS) {
             feedback_is_ready = 0U;
-            break;
+            timeout_cause |= (1U << i);
         }
     }
     __set_PRIMASK(irq_state);
@@ -344,6 +360,12 @@ void app_sentry_gimbal_ctrl_1khz(void)
         || !s_sampling.is_valid
         || (uint32_t)(now - s_sampling.ahrs_tick_ms)
             >= SENTRY_GIMBAL_FEEDBACK_TIMEOUT_MS) {
+        if (!s_sampling.instance || !s_sampling.is_valid
+            || (uint32_t)(now - s_sampling.ahrs_tick_ms)
+                >= SENTRY_GIMBAL_FEEDBACK_TIMEOUT_MS) {
+            timeout_cause |= (1U << 3);
+        }
+        g_sentry_gimbal_reset_cause |= timeout_cause;
 #if SENTRY_YAW_ID_ENABLE
         app_sentry_yaw_experiment_prepare(&s_yaw_experiment_context,&input, 0U);
 #endif
@@ -365,6 +387,7 @@ void app_sentry_gimbal_ctrl_1khz(void)
 
     if (!isfinite(s_pose.euler.yaw) || !isfinite(s_pose.euler.pitch)
         || !isfinite(s_pose.yaw_rate) || !isfinite(s_motor_state.pitch_cur_speed)) {
+        g_sentry_gimbal_reset_cause |= (1U << 4);
         gimbal_reset();
 
         gimbal_can2_tx();
@@ -373,12 +396,14 @@ void app_sentry_gimbal_ctrl_1khz(void)
     }
     /* 新鲜采样不等于滤波历史已建立；VQF 启动平均期间只更新姿态，不使能电机。 */
     if (!drv_imu_filter_is_ready(s_sampling.instance)) {
+        g_sentry_gimbal_reset_cause |= (1U << 5);
         gimbal_reset();
         gimbal_can2_tx();
         gimbal_debug_publish();
         return;
     }
     if (input.source == APP_GIMBAL_INPUT_ESTOP) {
+        g_sentry_gimbal_reset_cause |= (1U << 6);
         gimbal_update_cmd(&input);
         gimbal_reset();
         gimbal_can2_tx();
@@ -525,8 +550,8 @@ static void pid_init_all(void)
                  0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 2500.0f);
     lib_pid_set_integral_separation(&s_pid_yaw_small, SENTRY_GIMBAL_I_DEADBAND_RAD,
                                     SENTRY_GIMBAL_I_SEP_LOW_RAD, SENTRY_GIMBAL_I_SEP_HIGH_RAD);
-    /* 留足稳定裕度：kp=30000, kd=1050 远离 40 Hz 自激边界，kff_g=4200 对齐水平 0° 实测悬停电流。 */
-    lib_pid_init(&s_pid_pitch, 30000.0f, 8000.0f, 1050.0f, 4200.0f, 0.0f,
+    /* 纯同位电机速度阻尼 + kp=28000/kd=1100 提高阻尼比压超调并远离 40 Hz 抖动区。 */
+    lib_pid_init(&s_pid_pitch, 28000.0f, 8000.0f, 1100.0f, 4200.0f, 0.0f,
                  6000.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 3000.0f);
     lib_pid_set_integral_separation(&s_pid_pitch, SENTRY_GIMBAL_I_DEADBAND_RAD,
                                     SENTRY_GIMBAL_I_SEP_LOW_RAD, SENTRY_GIMBAL_I_SEP_HIGH_RAD);
@@ -585,6 +610,11 @@ static void gimbal_reset(void)
     s_pitch_ff.dynamic_lpf.out = 0.0f;
     s_pitch_ff.current = 0.0f;
     s_pitch_ff_mute_ms = 0U;
+    s_vqf_fire_hold_ms = 0U;
+    if (s_sampling.instance && s_sampling.instance->algorithm == DRV_IMU_ALGO_VQF
+        && s_sampling.instance->vqf_config.tau_acc != SENTRY_VQF_TAU_ACC_NORMAL) {
+        (void)drv_imu_vqf_set_tau_acc(s_sampling.instance, SENTRY_VQF_TAU_ACC_NORMAL);
+    }
     s_startup.is_settling = 0U;
     s_command_state.can.fire_override = 0U;
     s_command_state.can.pose_is_valid = 0U;
@@ -1292,17 +1322,25 @@ static void launch_control(void)
 
     switch (s_command_state.data.fire) {
     case APP_SENTRY_FIRE_OFF:
+    {
         memset(s_friction_impact, 0, sizeof(s_friction_impact));
         s_motor_state.current[MOTOR_DISC] = 0;
         lib_pid_reset(&s_pid_disc);
-        s_motor_state.current[MOTOR_FRIC_L] = (int16_t)lib_pid_calc(
+        /* 限流主动刹车：保持快速停轮，同时限制双 M3508 再生反灌峰值防打崩 24V/CAN2 引起抖动。 */
+        s_pid_fric_l.integral = 0.0f;
+        s_pid_fric_r.integral = 0.0f;
+        const float fric_l_brake = lib_pid_calc(
             &s_pid_fric_l, 0.0f,
             lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_L].speed), 0.005f);
-        s_motor_state.current[MOTOR_FRIC_R] = (int16_t)lib_pid_calc(
+        const float fric_r_brake = lib_pid_calc(
             &s_pid_fric_r, 0.0f,
             lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_R].speed), 0.005f);
-
+        s_motor_state.current[MOTOR_FRIC_L] = (int16_t)lib_clamp(
+            fric_l_brake, -SENTRY_FRICTION_BRAKE_CURRENT_MAX, SENTRY_FRICTION_BRAKE_CURRENT_MAX);
+        s_motor_state.current[MOTOR_FRIC_R] = (int16_t)lib_clamp(
+            fric_r_brake, -SENTRY_FRICTION_BRAKE_CURRENT_MAX, SENTRY_FRICTION_BRAKE_CURRENT_MAX);
         break;
+    }
     default:
         launcher_reset();
 

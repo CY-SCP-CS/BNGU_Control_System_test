@@ -61,6 +61,15 @@ uint8_t drv_imu_vqf_configure(drv_imu_t *imu, const drv_imu_vqf_config_t *config
     return 1U;
 }
 
+uint8_t drv_imu_vqf_set_tau_acc(drv_imu_t *imu, float tau_acc_s)
+{
+    if (!imu || !vqf_in_range(tau_acc_s, 0.0001f, 3600.0f)) {
+        return 0U;
+    }
+    imu->vqf_config.tau_acc = tau_acc_s;
+    return 1U;
+}
+
 void drv_imu_vqf_reset(drv_imu_t *imu)
 {
     drv_imu_vqf_state_t *s = &imu->filter.vqf;
@@ -90,7 +99,7 @@ static void vqf_filter_coefficients(float tau, float dt, double b[3], double a[2
     a[1] = (1.0-1.4142135623730950488*c+c*c)/d;
 }
 
-/** 改变 dt 时转换滤波历史，避免二阶滤波器输出跳变。last=NULL 时按上游方法近似末次输出。 */
+/** 改变 dt 或 tau 时转换滤波历史，避免二阶滤波器输出跳变。last=NULL 时按上游方法近似末次输出。 */
 static void vqf_adapt_lpf(const float last[], unsigned int n, const double old_b[3], const double old_a[2],
                           const double new_b[3], const double new_a[2], double state[], uint8_t initialized)
 {
@@ -100,7 +109,7 @@ static void vqf_adapt_lpf(const float last[], unsigned int n, const double old_b
     for (unsigned int i = 0U; i < n; ++i) {
         double y = last ? (double)last[i] : state[2U*i];
         state[2U*i] += (old_b[0]-new_b[0])*y;
-        state[2U*i+1U] += (old_b[1]-new_b[1]-old_a[0]+new_a[0])*y;
+        state[2U*i+1U] += (new_b[2]-new_a[1]-old_b[2]+old_a[1])*y;
     }
 }
 
@@ -109,21 +118,25 @@ static uint8_t vqf_update_coefficients(drv_imu_t *imu, float dt)
     drv_imu_vqf_state_t *s = &imu->filter.vqf;
     const drv_imu_vqf_config_t *c = &imu->vqf_config;
     double acc_b[3], acc_a[2], rest_b[3], rest_a[2];
-    float v, motion_w, vertical_w, rest_w, p;
-    if (s->coeff_dt == dt) {
+    float v = 0.0f, motion_w = 0.0f, vertical_w = 0.0f, rest_w = 0.0f, p;
+    const uint8_t dt_changed = (s->coeff_dt != dt);
+    const uint8_t tau_changed = (s->coeff_tau_acc != c->tau_acc);
+    if (!dt_changed && !tau_changed) {
         return 1U;
     }
-    v = 100.0f*dt/c->bias_forgetting_time;
-    p = vqf_square(c->bias_sigma_motion*100.0f);
-    motion_w = p*p/v+p;
-    vertical_w = motion_w/c->bias_vertical_forgetting_factor;
-    p = vqf_square(c->bias_sigma_rest*100.0f);
-    rest_w = p*p/v+p;
-    if (!imu_filter_positive(v) || !isfinite(motion_w) || !isfinite(vertical_w) || !isfinite(rest_w)) {
-        return 0U;
+    if (dt_changed) {
+        v = 100.0f*dt/c->bias_forgetting_time;
+        p = vqf_square(c->bias_sigma_motion*100.0f);
+        motion_w = p*p/v+p;
+        vertical_w = motion_w/c->bias_vertical_forgetting_factor;
+        p = vqf_square(c->bias_sigma_rest*100.0f);
+        rest_w = p*p/v+p;
+        if (!imu_filter_positive(v) || !isfinite(motion_w) || !isfinite(vertical_w) || !isfinite(rest_w)) {
+            return 0U;
+        }
+        vqf_filter_coefficients(c->rest_filter_tau, dt, rest_b, rest_a);
     }
     vqf_filter_coefficients(c->tau_acc, dt, acc_b, acc_a);
-    vqf_filter_coefficients(c->rest_filter_tau, dt, rest_b, rest_a);
     if (s->coeff_dt > 0.0f) {
         vqf_adapt_lpf(s->last_acc_lp, 3U, s->acc_b, s->acc_a, acc_b, acc_a, s->acc_lp_state,
                       s->lp_initialized[VQF_LP_ACC]);
@@ -131,20 +144,25 @@ static uint8_t vqf_update_coefficients(drv_imu_t *imu, float dt)
                       s->lp_initialized[VQF_LP_MOTION_R]);
         vqf_adapt_lpf(NULL, 2U, s->acc_b, s->acc_a, acc_b, acc_a, s->motion_bias_state,
                       s->lp_initialized[VQF_LP_MOTION_BIAS]);
-        vqf_adapt_lpf(s->rest_gyr_lp, 3U, s->rest_b, s->rest_a, rest_b, rest_a, s->rest_gyr_state,
-                      s->lp_initialized[VQF_LP_REST_GYR]);
-        vqf_adapt_lpf(s->rest_acc_lp, 3U, s->rest_b, s->rest_a, rest_b, rest_a, s->rest_acc_state,
-                      s->lp_initialized[VQF_LP_REST_ACC]);
+        if (dt_changed) {
+            vqf_adapt_lpf(s->rest_gyr_lp, 3U, s->rest_b, s->rest_a, rest_b, rest_a, s->rest_gyr_state,
+                          s->lp_initialized[VQF_LP_REST_GYR]);
+            vqf_adapt_lpf(s->rest_acc_lp, 3U, s->rest_b, s->rest_a, rest_b, rest_a, s->rest_acc_state,
+                          s->lp_initialized[VQF_LP_REST_ACC]);
+        }
     }
     memcpy(s->acc_b, acc_b, sizeof(acc_b));
     memcpy(s->acc_a, acc_a, sizeof(acc_a));
-    memcpy(s->rest_b, rest_b, sizeof(rest_b));
-    memcpy(s->rest_a, rest_a, sizeof(rest_a));
-    s->bias_v = v;
-    s->bias_motion_w = motion_w;
-    s->bias_vertical_w = vertical_w;
-    s->bias_rest_w = rest_w;
-    s->coeff_dt = dt;
+    s->coeff_tau_acc = c->tau_acc;
+    if (dt_changed) {
+        memcpy(s->rest_b, rest_b, sizeof(rest_b));
+        memcpy(s->rest_a, rest_a, sizeof(rest_a));
+        s->bias_v = v;
+        s->bias_motion_w = motion_w;
+        s->bias_vertical_w = vertical_w;
+        s->bias_rest_w = rest_w;
+        s->coeff_dt = dt;
+    }
     return 1U;
 }
 

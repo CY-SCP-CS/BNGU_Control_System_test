@@ -116,6 +116,7 @@ typedef struct {
     double acc_b[3], acc_a[2];
     double rest_b[3], rest_a[2];
     float coeff_dt;
+    float coeff_tau_acc;
     float bias_p0, bias_v, bias_motion_w, bias_vertical_w, bias_rest_w;
 } drv_imu_vqf_state_t;
 
@@ -292,6 +293,8 @@ void drv_imu_vqf_default_config(drv_imu_vqf_config_t *config);
  */
 uint8_t drv_imu_ekf_configure(drv_imu_t *imu, const drv_imu_ekf_config_t *config);
 uint8_t drv_imu_vqf_configure(drv_imu_t *imu, const drv_imu_vqf_config_t *config);
+/** 运行时动态调整 VQF 的 tau_acc（s），平滑转换二阶滤波状态、不重置四元数；成功返回 1。 */
+uint8_t drv_imu_vqf_set_tau_acc(drv_imu_t *imu, float tau_acc_s);
 /** 直接调用会自动切换到相应算法，参数约定同 drv_imu_update。 */
 void drv_imu_ekf_update(drv_imu_t *imu, float dt);
 void drv_imu_vqf_update(drv_imu_t *imu, float dt);

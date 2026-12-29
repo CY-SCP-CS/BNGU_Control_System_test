@@ -8,6 +8,7 @@ static uint8_t s_port_buffer[DRV_DBUS_BUFFER_SIZE];
 static drv_dbus_data_t s_port_data;
 static drv_dbus_data_t s_port_snapshot;
 static volatile uint8_t s_port_is_valid;
+static volatile uint8_t s_port_bad_frames;
 
 static void drv_dbus_port_uart_idle_handler(UART_HandleTypeDef *huart)
 {
@@ -36,8 +37,15 @@ static void drv_dbus_port_uart_idle_handler(UART_HandleTypeDef *huart)
         }
         if (is_valid) {
             s_port_data = decoded;
+            s_port_bad_frames = 0U;
+            s_port_is_valid = 1U;
+        } else if (s_port_bad_frames < 5U) {
+            /* 忽略单帧/偶发 EMI 误码，连续 5 帧异常（约 70 ms）再判失效。 */
+            s_port_bad_frames++;
+            if (s_port_bad_frames >= 5U) {
+                s_port_is_valid = 0U;
+            }
         }
-        s_port_is_valid = is_valid;
     }
     (void)bsp_uart_rx_dma(huart, s_port_buffer, sizeof(s_port_buffer));
 }
@@ -46,6 +54,7 @@ void drv_dbus_port_init(void)
 {
     s_port_huart = &huart3;
     s_port_is_valid = 0U;
+    s_port_bad_frames = 0U;
     memset(&s_port_data, 0, sizeof(s_port_data));
     bsp_uart_clear_idle(s_port_huart);
     bsp_uart_enable_idle_it(s_port_huart);

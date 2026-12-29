@@ -94,8 +94,11 @@ typedef struct {
 #define SENTRY_GIMBAL_PITCH_TAR_SPEED_MAX 5.0f // pitch 最大目标角速度，rad/s。
 
 /* 云台使能前等待有效反馈；运行中丢失反馈时停止输出并重新等待。 */
-#define SENTRY_GIMBAL_FEEDBACK_TIMEOUT_MS 20U // IMU / 三个云台电机反馈的失效时间。
+#define SENTRY_GIMBAL_FEEDBACK_TIMEOUT_MS 50U // IMU / 三个云台电机反馈的失效时间（抗 CAN2/滑环瞬态丢帧）。
 #define SENTRY_GIMBAL_STARTUP_WAIT_MS     20U // 反馈持续有效后的启动等待时间。
+#define SENTRY_VQF_TAU_ACC_NORMAL         3.0f  // 正常态 VQF 加速度计修正时间常数，s。
+#define SENTRY_VQF_TAU_ACC_FIRE           30.0f // 连发期间 VQF 加速度计修正时间常数，s（将 6 s 后坐力漂移压到 < 0.05°）。
+#define SENTRY_VQF_FIRE_HOLD_MS           300U  // 停火后保持长 tau_acc 的余震时长，ms。
 
 /* CAN 模式下的最低优先级自动巡扫，角度和角速度单位均为 rad、rad/s。 */
 #define SENTRY_GIMBAL_SCAN_ENABLE       1U
@@ -128,6 +131,7 @@ typedef struct {
 #define SENTRY_FRICTION_TAR_SPEED 700.0f // 摩擦轮目标角速度，rad/s。
 #define SENTRY_FRICTION_FF_GAIN 1.0f // 摩擦轮速度前馈增益，电流/(rad/s)。
 #define SENTRY_FRICTION_FF_LIMIT 3000.0f // 摩擦轮速度前馈电流限幅。
+#define SENTRY_FRICTION_BRAKE_CURRENT_MAX 2500.0f // 停火主动刹车电流上限，防再生反灌冲击引发云台复位。
 #define SENTRY_FRICTION_FIRE_LOAD_FF 1000.0f // FIRE_ON 供弹持续负载前馈电流。
 #define SENTRY_FRICTION_IMPACT_DROP_THRESHOLD 4.0f // 5 ms 内转速突降检测阈值，rad/s。
 #define SENTRY_FRICTION_IMPACT_GAIN 40.0f // 掉速冲击补偿增益，电流/(rad/s)。
