@@ -48,10 +48,11 @@ static void test_friction(void)
 {
     uint8_t left[8] = {0};
     uint8_t right[8] = {0};
-    FRICTION.param = (friction_param_t){
+    FRICTION.left_param = (friction_param_t){
         .speed_kp = 10, .speed_ki = 250, .speed_max_iout = 10,
         .max_current = 40, .max_speed = 5,
     };
+    FRICTION.right_param = FRICTION.left_param;
     receive(0x207, left, 8);
     receive(0x208, right, 7);
     launcher_ctrl(FEEDER_STEP, 10.0f);
@@ -78,7 +79,18 @@ static void test_friction(void)
     launcher_ctrl(FEEDER_STEP, -3.0f);
     assert(LEFT.output_current == -33 && RIGHT.output_current == 33);
     launcher_frame_send_currents();
-    FRICTION.param.speed_kp = NAN;
+    launcher_ctrl(FEEDER_STEP, 0.0f);
+    FRICTION.right_param = (friction_param_t){
+        .speed_kp = 3, .speed_ki = 0, .speed_max_iout = 0,
+        .max_current = 20, .max_speed = 2,
+    };
+    launcher_ctrl(FEEDER_STEP, 10.0f);
+    assert(LEFT.target_speed == 5 && RIGHT.target_speed == -2);
+    assert(LEFT.output_current == 40 && RIGHT.output_current == -6);
+    FRICTION.right_param.max_current = 4;
+    launcher_ctrl(FEEDER_STEP, 10.0f);
+    assert(LEFT.output_current == 40 && RIGHT.output_current == -4);
+    FRICTION.right_param.speed_kp = NAN;
     launcher_ctrl(FEEDER_STEP, -10.0f);
     assert(!LEFT.output_current && !RIGHT.output_current);
     assert(frames == 2);

@@ -508,7 +508,7 @@ static void armored_write_u16(uint8_t *p, uint16_t value)
 
 static bool armored_pulse_valid(uint16_t pulse)
 {
-    return pulse >= 500U && pulse <= 1500U;
+    return pulse >= 500U && pulse <= 2500U;
 }
 
 #if CURRENT_BOARD == BOARD_GIMBAL

@@ -9,6 +9,7 @@
 #include "App/Armored/gimbal/app_Armored_extension_ctrl.h"
 #include "App/Armored/gimbal/app_Armored_launcher.h"
 #include "Drv/Drv_servo/drv_servo_port.h"
+#include "Drv/Drv_vofa/drv_vofa.h"
 #include "Lib/Lib_math/lib_math.h"
 
 /** 云台板接收的控制命令集合 */
@@ -263,14 +264,36 @@ static void armored_lift_control(void)
 static void armored_launcher_control(void)
 {
 #if ARMORED_FEEDER_TEST_ENABLE
-    /* B6 仅允许独立调速。台架模式不响应 B7。 */
-    const float speed = s_gimbal_cmd.aux.feeder_enable == 1U
-                      ? launcher_debug.feeder.param.test_speed_rad_s : 0.0f;
-    feeder_speed_test(speed);
+    /* 0x154 B6 控制拨盘，B7 控制加速轮。 */
+    const float feeder_speed = s_gimbal_cmd.aux.feeder_enable == 1U
+                             ? launcher_debug.feeder.param.test_speed_rad_s : 0.0f;
+    const float friction_speed = s_gimbal_cmd.aux.friction_enable == 1U
+                               ? launcher_debug.friction.test_speed_rad_s : 0.0f;
+    launcher_speed_test(feeder_speed, friction_speed);
 #else
     launcher_ctrl(s_gimbal_cmd.feeder, s_gimbal_cmd.friction_speed_rad_s);
 #endif
 }
+
+#if !GIMBAL_PITCH_VOFA_ENABLE
+/* 每 8 ms 发送一帧，每组依次为目标速度、实际速度（rad/s）。 */
+static void armored_launcher_vofa_send(void)
+{
+    static uint8_t divider;
+    if (++divider < 2U) {return;}
+    divider = 0U;
+
+    const float data[] = {
+        launcher_debug.feeder.monitor.target_speed,         // CH0 拨盘
+        launcher_debug.feeder.monitor.actual_speed,         // CH1
+        launcher_debug.friction.left_monitor.target_speed,  // CH2 左加速轮
+        launcher_debug.friction.left_monitor.actual_speed,  // CH3
+        launcher_debug.friction.right_monitor.target_speed, // CH4 右加速轮
+        launcher_debug.friction.right_monitor.actual_speed, // CH5
+    };
+    (void)drv_vofa_port_send_n(data, sizeof(data) / sizeof(data[0]));
+}
+#endif
 
 static void armored_servo_control(void)
 {
@@ -302,6 +325,9 @@ void app_armored_g_ctrl_1khz(void)
         armored_pc_attitude_send();
         armored_launcher_control();
         launcher_frame_send_currents();
+#if !GIMBAL_PITCH_VOFA_ENABLE
+        armored_launcher_vofa_send();
+#endif
         break;
     case 2:
         armored_pc_feedback_send();

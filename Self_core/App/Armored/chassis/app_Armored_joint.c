@@ -74,12 +74,12 @@ uint8_t joint_motor_config_init(void)
     }
     joint_FL.MIT_kp = 0.0f;
     joint_FL.MIT_kd = 0.0f;
-    lib_pid_init(&joint_FL.Height_ctrl,0.0f,0.0f,
-        0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f);
-    lib_pid_init(&joint_FL.pitch_ctrl,0.0f,0.0f,
-        0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f);
-    lib_pid_init(&joint_FL.roll_ctrl,0.0f,0.0f,
-        0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f);
+    lib_pid_init(&joint_FL.Height_ctrl,3.0f,0.0f,0.12f,1.0f,
+        0.0f,GRAVITY_ARMORED / 4.0f,0.0f,0.0f,110.0f,0.0f);
+    lib_pid_init(&joint_FL.pitch_ctrl,8.0f,0.0f,
+        0.25f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
+    lib_pid_init(&joint_FL.roll_ctrl,6.0f,0.0f,
+        0.20f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
 
     if (drv_motor_init_dm(&joint_RL.dm_motor,DRV_MOTOR_DM_MODE_MIT ,DM_JOINT_RL_CAN_ID,
         DM_JOINT_RL_MASTER_ID,DM_JOINT_MOTOR_P_MAX,DM_JOINT_MOTOR_V_MAX,DM_JOINT_MOTOR_T_MAX) != 1U) {
@@ -87,12 +87,12 @@ uint8_t joint_motor_config_init(void)
     }
     joint_RL.MIT_kp = 0.0f;
     joint_RL.MIT_kd = 0.0f;
-    lib_pid_init(&joint_RL.Height_ctrl,0.0f,0.0f,
-        0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f);
-    lib_pid_init(&joint_RL.pitch_ctrl,0.0f,0.0f,
-        0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f);
-    lib_pid_init(&joint_RL.roll_ctrl,0.0f,0.0f,
-        0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f);
+    lib_pid_init(&joint_RL.Height_ctrl,3.0f,0.0f,0.12f,1.0f,
+        0.0f,GRAVITY_ARMORED / 4.0f,0.0f,0.0f,110.0f,0.0f);
+    lib_pid_init(&joint_RL.pitch_ctrl,8.0f,0.0f,
+        0.25f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
+    lib_pid_init(&joint_RL.roll_ctrl,6.0f,0.0f,
+        0.20f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
 
     if (drv_motor_init_dm(&joint_FR.dm_motor,DRV_MOTOR_DM_MODE_MIT ,DM_JOINT_FR_CAN_ID,
         DM_JOINT_FR_MASTER_ID,DM_JOINT_MOTOR_P_MAX,DM_JOINT_MOTOR_V_MAX,DM_JOINT_MOTOR_T_MAX) != 1U) {
@@ -100,12 +100,12 @@ uint8_t joint_motor_config_init(void)
     }
     joint_FR.MIT_kp = 0.0f;
     joint_FR.MIT_kd = 0.0f;
-    lib_pid_init(&joint_FR.Height_ctrl,0.0f,0.0f,
-        0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f);
-    lib_pid_init(&joint_FR.pitch_ctrl,0.0f,0.0f,
-        0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f);
-    lib_pid_init(&joint_FR.roll_ctrl,0.0f,0.0f,
-        0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f);
+    lib_pid_init(&joint_FR.Height_ctrl,3.0f,0.0f,0.12f,1.0f,
+        0.0f,GRAVITY_ARMORED / 4.0f,0.0f,0.0f,110.0f,0.0f);
+    lib_pid_init(&joint_FR.pitch_ctrl,8.0f,0.0f,
+        0.25f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
+    lib_pid_init(&joint_FR.roll_ctrl,6.0f,0.0f,
+        0.20f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
 
     if (drv_motor_init_dm(&joint_RR.dm_motor,DRV_MOTOR_DM_MODE_MIT ,DM_JOINT_RR_CAN_ID,
         DM_JOINT_RR_MASTER_ID,DM_JOINT_MOTOR_P_MAX,DM_JOINT_MOTOR_V_MAX,DM_JOINT_MOTOR_T_MAX) != 1U) {
@@ -113,12 +113,12 @@ uint8_t joint_motor_config_init(void)
     }
     joint_RR.MIT_kp = 0.0f;
     joint_RR.MIT_kd = 0.0f;
-    lib_pid_init(&joint_RR.Height_ctrl,0.0f,0.0f,
-        0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f);
-    lib_pid_init(&joint_RR.pitch_ctrl,0.0f,0.0f,
-        0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f);
-    lib_pid_init(&joint_RR.roll_ctrl,0.0f,0.0f,
-        0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f,0.0f);
+    lib_pid_init(&joint_RR.Height_ctrl,3.0f,0.0f,0.12f,1.0f,
+        0.0f,GRAVITY_ARMORED / 4.0f,0.0f,0.0f,110.0f,0.0f);
+    lib_pid_init(&joint_RR.pitch_ctrl,8.0f,0.0f,
+        0.25f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
+    lib_pid_init(&joint_RR.roll_ctrl,6.0f,0.0f,
+        0.20f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
     return 1U;
 }
 
@@ -275,8 +275,9 @@ float joint_motor_get_height(void)
         return NAN;
     }
 
+    /* 四腿零位均竖直向下，镜像安装只改变角度符号。 */
     const float height = DM_JOINT_LENGTH *
-        (-cosf(pos_fl) + cosf(pos_rl) + cosf(pos_fr) - cosf(pos_rr)) / 4.0f;
+        (cosf(pos_fl) + cosf(pos_rl) + cosf(pos_fr) + cosf(pos_rr)) / 4.0f;
     return isfinite(height) ? height : NAN;
 }
 
@@ -322,12 +323,11 @@ uint8_t joint_motor_vmc_force_calc(float pitch ,float roll,
 /**
  * @brief 根据各路虚拟支撑力计算关节扭矩。
  * @return 1：计算成功；0：输入或计算结果无效，保留原扭矩。
- * @note 符号按现有高度公式推导，须与实际机械零位、转向一致。
+ * @note 每腿 h = L cos(q)，支撑扭矩为 F dh/dq = -F L sin(q)。
  */
 uint8_t joint_motor_vmc_torque_calc(void)
 {
     dm_joint_motor *motors[4] = {&joint_FL, &joint_RL, &joint_FR, &joint_RR};
-    const float signs[4] = {1.0f, -1.0f, -1.0f, 1.0f};
     const float length_m = DM_JOINT_LENGTH * 0.001f;
     float torques[4];
 
@@ -339,7 +339,7 @@ uint8_t joint_motor_vmc_torque_calc(void)
 
         if (!isfinite(angle) || !isfinite(force)) {return 0U;}
 
-        torques[i] = signs[i] * force * length_m * sinf(angle);
+        torques[i] = -force * length_m * sinf(angle);
 
         if (!isfinite(torques[i])) {return 0U;}
     }

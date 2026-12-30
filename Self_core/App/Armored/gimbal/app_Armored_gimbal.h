@@ -7,6 +7,11 @@
 
 #include "Config/armored/armored_cfg.h"
 
+/* UART1 JustFloat 只发送一种帧：1 为 Pitch，0 为拨盘和加速轮。 */
+#ifndef GIMBAL_PITCH_VOFA_ENABLE
+#define GIMBAL_PITCH_VOFA_ENABLE 0
+#endif
+
 /* 摄像头 Pitch 实测位置，抬头时编码器读数减小。 */
 #define HERO_PITCH_TOP_COUNT     2211U
 #define HERO_PITCH_CENTER_COUNT  3053U

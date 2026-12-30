@@ -4,7 +4,7 @@
 #include "tim.h"
 
 #define SERVO_MIN_PULSE_US  500U
-#define SERVO_MAX_PULSE_US  1500U
+#define SERVO_MAX_PULSE_US  2500U
 
 #define DRV_SERVO_P1_INITIAL_US   500U
 #define DRV_SERVO_P2_INITIAL_US  800U
