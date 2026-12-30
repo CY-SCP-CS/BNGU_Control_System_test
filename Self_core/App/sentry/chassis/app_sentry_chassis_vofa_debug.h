@@ -18,10 +18,10 @@ static volatile uint32_t s_chassis_vofa_meter_frames;
 static uint32_t s_chassis_vofa_meter_snapshot;
 static uint8_t s_chassis_vofa_divider;
 
-/* Keil Watch: 0 power, 1 live motion, 2 replay frozen samples, 3 rearm, 4 steering, 5 preview, 6 yaw feedback, 7 power detail, 8 drive diagnosis, 9 spin tracking.
+/* Keil Watch: 0 power, 1 live motion, 2 replay frozen samples, 3 rearm, 4 steering, 5 preview, 6 yaw feedback, 7 power detail, 8 drive diagnosis, 9 spin tracking, 10 power fit, 11 CAN inventory, 12 power fit with TX counts.
  * Only the control loop writes the ring. Replay never feeds the control path. */
 enum { MOTION_DEPTH = 1024, MOTION_CHANNELS = 16, MOTION_PERIOD_MS = 10 };
-volatile uint32_t chassis_vofa_mode = 9U;
+volatile uint32_t chassis_vofa_mode = 12U;
 volatile uint32_t chassis_log_frozen;
 volatile uint32_t chassis_log_remaining;
 static float s_motion_log[MOTION_DEPTH][MOTION_CHANNELS];
@@ -214,9 +214,209 @@ static void motion_vofa_send(const app_chassis_comm_rx_t *rx, uint8_t stopped)
     }
 }
 
+/* Mode 11: receive-only inventory. One slot per (bus, format, ID).
+ * The ISR only updates counters and the latest payload. */
+enum { CAN_SCAN_SLOTS = 16 };
+typedef struct {
+    uint32_t id, count;
+    uint8_t extended, len, data[8];
+} can_scan_entry_t;
+typedef struct {
+    can_scan_entry_t entries[CAN_SCAN_SLOTS];
+    unsigned used, overflow;
+} can_scan_bus_t;
+static volatile can_scan_bus_t s_scan[2];
+static unsigned s_scan_bus, s_scan_next[2];
+
+/* Modes 11/12: one motor command pair per three normal control ticks. Only the normal control path calls
+ * this gate. ESTOP and command loss always send both zero frames immediately. */
+static struct {
+    unsigned ticks, skipped, drive_accepted, steer_accepted;
+} s_scan_tx;
+
+static int chassis_scan_skip_motor_tx(void)
+{
+    if ((chassis_vofa_mode != 11U && chassis_vofa_mode != 12U) ||
+        s_chassis_vofa_elapsed_ms % 3U == 0U) return 0;
+    ++s_scan_tx.skipped;
+    return 1;
+}
+
+static void chassis_scan_receive(CAN_HandleTypeDef *bus, uint32_t id, uint8_t extended,
+                                 const uint8_t *data, uint8_t len)
+{
+    if (chassis_vofa_mode != 11U) return;
+    volatile can_scan_bus_t *scan = &s_scan[bus == &hcan2];
+    unsigned index = 0;
+    while (index < scan->used) {
+        if (scan->entries[index].id == id && scan->entries[index].extended == extended) break;
+        ++index;
+    }
+    if (index == CAN_SCAN_SLOTS) {
+        ++scan->overflow;
+        return;
+    }
+    volatile can_scan_entry_t *entry = &scan->entries[index];
+    if (index == scan->used) {
+        entry->id = id;
+        entry->extended = extended;
+        ++scan->used;
+    }
+    ++entry->count;
+    entry->len = len;
+    for (unsigned i = 0; i < len; ++i) entry->data[i] = data[i];
+}
+
+/* I0 ms, I1 hardware CAN number, I2 low 16 ID bits (-1 empty, -2 overflow),
+ * I3 high ID bits (-1 standard), I4 DLC, I5 count, I6..9 little-endian words. */
+static void chassis_scan_send(void)
+{
+    /* One diagnostic row per 1000 control cycles. Bus 0 is local telemetry:
+     * I2 marker, I3/I4 mailbox accepts (drive/steer), I5 valid meter count,
+     * I6 intentionally skipped pairs. Mailbox acceptance does not imply ACK. */
+    if (s_scan_tx.ticks >= 1000U) {
+        const float stats[10] = {
+            (float)bsp_tim_get_tick_ms(), 0, -333,
+            (float)s_scan_tx.drive_accepted, (float)s_scan_tx.steer_accepted,
+            (float)s_chassis_vofa_meter_snapshot, (float)s_scan_tx.skipped
+        };
+        memset(&s_scan_tx, 0, sizeof(s_scan_tx));
+        drv_vofa_status_t status = drv_vofa_port_send_n(stats, 10U);
+        if (status == DRV_VOFA_ERR_BUSY) ++chassis_vofa_busy_count;
+        else if (status != DRV_VOFA_OK) ++chassis_vofa_error_count;
+        return;
+    }
+    const unsigned bus = s_scan_bus;
+    const unsigned index = s_scan_next[bus];
+    const volatile can_scan_bus_t *scan = &s_scan[bus];
+    can_scan_entry_t entry = {0};
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    unsigned used = scan->used;
+    unsigned overflow = scan->overflow;
+    if (index < used) entry = scan->entries[index];
+    __set_PRIMASK(mask);
+
+    float frame[10] = {(float)bsp_tim_get_tick_ms(), (float)(bus + 1U), -1.0f, -1.0f};
+    if (index < used) {
+        frame[2] = (float)(entry.id & 0xffffU);
+        if (entry.extended) frame[3] = (float)(entry.id >> 16);
+        frame[4] = (float)entry.len;
+        frame[5] = (float)entry.count;
+        for (unsigned i = 0; i < entry.len; ++i) {
+            frame[6 + i/2] += (float)((unsigned)entry.data[i] << (8 * (i % 2)));
+        }
+    } else if (overflow) {
+        frame[2] = -2.0f;
+        frame[5] = (float)overflow;
+    }
+    drv_vofa_status_t result = drv_vofa_port_send_n(frame, 10U);
+    if (result == DRV_VOFA_OK) {
+        s_scan_next[bus] = index + 1U < used + (overflow != 0U) ? index + 1U : 0U;
+        s_scan_bus ^= 1U;
+    } else if (result == DRV_VOFA_ERR_BUSY) {
+        ++chassis_vofa_busy_count;
+    } else {
+        ++chassis_vofa_error_count;
+    }
+}
+
+/* Mode 10: average nonlinear features over ten control ticks. Keep the
+ * latest unfiltered meter sample and its sequence for offline time alignment.
+ * I0 ms, I1 meter frame, I2 W, I3..5 drive, I6/7 raw 0x212/0x321 counts,
+ * I8 latest plausible 0x321 watts (-1 if unavailable), I9 0x212 age/status.
+ * Mode 12 substitutes drive/steer mailbox accepts per 10 ms for I7/I8. */
+enum { POWER_FIT_TICKS = 10 };
+static volatile uint32_t s_meter_rx_ms;
+static uint32_t s_meter_snapshot_ms;
+static struct {
+    float sum[3];
+    unsigned ticks;
+    int status;
+} s_fit_window;
+
+/* Passive protocol probe. Never supply the alternate reading to the limiter. */
+typedef struct {
+    uint32_t frames_212, frames_321;
+    float alternate_w;
+} meter_probe_t;
+static volatile meter_probe_t s_probe_rx;
+static meter_probe_t s_probe;
+
+static void probe_xtqz_meter(uint32_t id, uint8_t *data, uint8_t len)
+{
+    if (id != DRV_POWER_CAN_ID_XTQZ) return;
+    ++s_probe_rx.frames_321;
+    s_probe_rx.alternate_w = -1.0f;
+    if (!data || len != 8U) return;
+    xtqz_powermeter_data_t meter;
+    drv_xtqz_power_solve(data, &meter);
+    if (meter.voltage >= 5.0f && meter.voltage <= 60.0f) {
+        s_probe_rx.alternate_w = meter.power;
+    }
+}
+
+static void power_fit_sample(uint8_t stopped, const uint32_t motor_ms[MOTOR_COUNT])
+{
+    const app_sentry_power_model_result_t *model = &s_power_state.model;
+    const uint32_t now = bsp_tim_get_tick_ms();
+    if (stopped) s_fit_window.status = -1;
+    if (!model->inputs_seen || !model->calculation_ok) s_fit_window.status = -2;
+    for (unsigned i = 0; i < MOTOR_COUNT; ++i) {
+        if (now - motor_ms[i] > 10U) s_fit_window.status = -2;
+    }
+    if (!model->meter_seen) s_fit_window.status = -3;
+
+    for (unsigned term = 0; term < 3; ++term) {
+        s_fit_window.sum[term] += model->features[0][term];
+    }
+    if (++s_fit_window.ticks < POWER_FIT_TICKS) return;
+
+    float frame[10] = {
+        (float)now, (float)s_chassis_vofa_meter_snapshot, model->measured_raw_w
+    };
+    for (unsigned term = 0; term < 3; ++term) {
+        frame[3 + term] = s_fit_window.sum[term] / POWER_FIT_TICKS;
+    }
+    frame[6] = (float)s_probe.frames_212;
+    if (chassis_vofa_mode == 12U) {
+        frame[7] = (float)s_scan_tx.drive_accepted;
+        frame[8] = (float)s_scan_tx.steer_accepted;
+        memset(&s_scan_tx, 0, sizeof(s_scan_tx));
+    } else {
+        frame[7] = (float)s_probe.frames_321;
+        frame[8] = s_probe.alternate_w;
+    }
+    frame[9] = s_fit_window.status ? (float)s_fit_window.status : (float)(now - s_meter_snapshot_ms);
+    memset(&s_fit_window, 0, sizeof(s_fit_window));
+    drv_vofa_status_t result = drv_vofa_port_send_n(frame, 10U);
+    if (result == DRV_VOFA_ERR_BUSY) ++chassis_vofa_busy_count;
+    else if (result != DRV_VOFA_OK) ++chassis_vofa_error_count;
+}
+
+/* A Watch mode change must not mix two reporting windows. */
+static inline void chassis_vofa_begin_tick(void)
+{
+    static uint32_t previous_mode;
+    const uint32_t mode = chassis_vofa_mode;
+    if (previous_mode == mode) return;
+    previous_mode = mode;
+    memset(&s_fit_window, 0, sizeof(s_fit_window));
+    memset(&s_scan_tx, 0, sizeof(s_scan_tx));
+}
+
 static inline void chassis_vofa_debug_reset(void)
 {
     motion_log_reset();
+    memset(&s_fit_window, 0, sizeof(s_fit_window));
+    s_probe = (meter_probe_t){0U, 0U, -1.0f};
+    s_probe_rx = s_probe;
+    bsp_can_set_observer(NULL);
+    memset(&s_scan_tx, 0, sizeof(s_scan_tx));
+    s_scan_bus = s_scan_next[0] = s_scan_next[1] = 0U;
+    for (unsigned bus = 0; bus < 2; ++bus) s_scan[bus] = (can_scan_bus_t){ .used = 0U, .overflow = 0U };
+    bsp_can_set_observer(chassis_scan_receive);
+    s_meter_rx_ms = s_meter_snapshot_ms = 0U;
     drive_ref_reset();
     s_chassis_vofa_elapsed_ms = 0U;
     s_chassis_vofa_meter_frames = 0U;
@@ -226,6 +426,7 @@ static inline void chassis_vofa_debug_reset(void)
 
 static inline void chassis_vofa_debug_meter_received(void)
 {
+    s_meter_rx_ms = bsp_tim_get_tick_ms();
     ++s_chassis_vofa_meter_frames;
 }
 
@@ -233,9 +434,11 @@ static inline void chassis_vofa_debug_meter_received(void)
 static inline void chassis_vofa_debug_meter_snapshot(void)
 {
     s_chassis_vofa_meter_snapshot = s_chassis_vofa_meter_frames;
+    s_probe = s_probe_rx;
+    s_meter_snapshot_ms = s_meter_rx_ms;
 }
 
-static inline void chassis_vofa_debug_send(const app_chassis_comm_rx_t *rx, uint8_t stopped)
+static inline void chassis_vofa_debug_send(const app_chassis_comm_rx_t *rx, uint8_t stopped, const uint32_t motor_ms[MOTOR_COUNT])
 {
     ++s_chassis_vofa_elapsed_ms;
     chassis_cmd_age_ms = rx->speed_is_valid ? bsp_tim_get_tick_ms() - rx->speed_rx_tick_ms : UINT32_MAX;
@@ -245,6 +448,17 @@ static inline void chassis_vofa_debug_send(const app_chassis_comm_rx_t *rx, uint
         drive_ref_step(s_motion_state.tar_speed.vx_speed, s_motion_state.tar_speed.vy_speed,
                        s_motion_gyro_z, s_motion_state.cmd_speed.vx_speed == 0.0f &&
                        s_motion_state.cmd_speed.vy_speed == 0.0f);
+    }
+    if (chassis_vofa_mode == 11U || chassis_vofa_mode == 12U) {
+        ++s_scan_tx.ticks;
+    }
+    if (chassis_vofa_mode == 10U || chassis_vofa_mode == 12U) {
+        power_fit_sample(stopped, motor_ms);
+        return;
+    }
+    if (chassis_vofa_mode == 11U) {
+        if (s_chassis_vofa_elapsed_ms % MOTION_PERIOD_MS == 0U) chassis_scan_send();
+        return;
     }
     if (chassis_vofa_mode != 0U && chassis_vofa_mode != 7U) {
 
@@ -283,9 +497,10 @@ static inline void chassis_vofa_debug_send(const app_chassis_comm_rx_t *rx, uint
     (void)drv_vofa_port_send_n(data, CHASSIS_POWER_VOFA_CHANNELS);
 }
 #else
+static inline void chassis_vofa_begin_tick(void) {}
 static inline void chassis_vofa_debug_reset(void) {}
 static inline void chassis_vofa_debug_meter_received(void) {}
 static inline void chassis_vofa_debug_meter_snapshot(void) {}
-static inline void chassis_vofa_debug_send(const app_chassis_comm_rx_t *rx, uint8_t stopped) { (void)rx; (void)stopped; }
+static inline void chassis_vofa_debug_send(const app_chassis_comm_rx_t *rx, uint8_t stopped, const uint32_t motor_ms[MOTOR_COUNT]) { (void)motor_ms; (void)rx; (void)stopped; }
 #endif
 #endif

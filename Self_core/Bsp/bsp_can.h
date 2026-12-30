@@ -7,6 +7,11 @@
 
 #include "bsp_cfg.h"
 
+/* Optional data-frame observer, called in the RX ISR before ID dispatch. */
+typedef void (*bsp_can_observer_t)(CAN_HandleTypeDef *bus, uint32_t id, uint8_t extended,
+                                   const uint8_t *data, uint8_t len);
+void bsp_can_set_observer(bsp_can_observer_t observer);
+
 #define BSP_CAN_REG_MAX  16//CAN1/CAN2最大回调注册数量
 
 typedef void (*bsp_can_rx_callback_t)(uint32_t std_id, uint8_t *data, uint8_t len);//CAN接收回调函数指针
