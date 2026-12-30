@@ -7,7 +7,6 @@
 #include <math.h>
 
 #define LAUNCHER_DT          0.004f
-#define WINDMILL_FEEDBACK_TIMEOUT_MS 20U
 #define FEEDER_CPR           8192
 #define FEEDER_RAD_PER_COUNT (2.0f * LIB_PI / (FEEDER_CPR * DRV_MOTOR_M3508_REDUCTION))
 #define FEEDER_STEP_ANGLE    (LIB_PI / 3.0f)
@@ -29,12 +28,11 @@ typedef enum {
     FEEDER_STATE_STOP = 0,
     FEEDER_STATE_HOLD,
     FEEDER_STATE_MOVING,
-    FEEDER_STATE_WINDMILL
+    FEEDER_STATE_SPEED_TEST
 } feeder_state_t;
 
 typedef struct {
     int64_t count;
-    uint32_t last_rx_tick;
     drv_motor_data_t motor;
     bool valid;
 } feeder_feedback_t;
@@ -54,7 +52,6 @@ typedef struct {
 
 typedef struct {
     drv_motor_data_t motor;
-    uint32_t last_rx_tick;
     bool valid;
 } friction_feedback_t;
 
@@ -64,15 +61,42 @@ typedef struct {
     int16_t send_current;
 } friction_motor_t;
 
-friction_motor_t s_left, s_right;
+static friction_motor_t s_left, s_right;
 
-/* 闭环参数默认清零，风车使用单独的电流上限。monitor 只发布观测值。 */
+/* 台架调速默认参数。monitor 只发布观测值，不作为控制输入。 */
 volatile launcher_debug_t launcher_debug = {
-    .feeder.param.windmill_current_limit = 1000,
-    .friction.param.max_current = 1000.0f,
+    .feeder.param = {
+        .position_kp = 0.0f,
+        .speed_kp = 1200.0f,
+        .speed_ki = 400.0f,
+        .speed_max_iout = 500.0f,
+        .max_speed = 2000.0f,
+        .max_acceleration = 0.0f,
+        .max_current = 16384.0f,
+        .position_tolerance = 0.0f,
+        .speed_tolerance = 500.0f,
+        .test_speed_rad_s = -3.0f,
+    },
+    .friction = {
+        .test_speed_rad_s = -500.0f,
+        .left_param = {
+            .speed_kp = 60.0f,
+            .speed_ki = 0.0f,
+            .speed_max_iout = 0.0f,
+            .max_current = 16384.0f,
+            .max_speed = 500.0f,
+        },
+        .right_param = {
+            .speed_kp = 55.0f,
+            .speed_ki = 0.0f,
+            .speed_max_iout = 0.0f,
+            .max_current = 16384.0f,
+            .max_speed = 500.0f,
+        },
+    },
 };
-volatile feeder_feedback_t s_feedback;
-  feeder_motor_t s_feeder;
+static volatile feeder_feedback_t s_feedback;
+static feeder_motor_t s_feeder;
 static bool s_launcher_initialized;
 
 /* 按 CAN 接收频率累计转子圈数。第一次有效反馈定义相对零点。 */
@@ -86,9 +110,7 @@ static void launcher_feedback(uint32_t id, uint8_t *data, uint8_t len)
 
     if (id == FRICTION_MOTOR_L_FEEDBACK_ID || id == FRICTION_MOTOR_R_FEEDBACK_ID) {
         friction_motor_t *wheel = id == FRICTION_MOTOR_L_FEEDBACK_ID ? &s_left : &s_right;
-        wheel->feedback = (friction_feedback_t){
-            .motor = motor, .last_rx_tick = HAL_GetTick(), .valid = true,
-        };
+        wheel->feedback = (friction_feedback_t){.motor = motor, .valid = true};
         return;
     }
     if (id != FEEDER_MOTOR_FEEDBACK_ID) return;
@@ -99,7 +121,6 @@ static void launcher_feedback(uint32_t id, uint8_t *data, uint8_t len)
         else if (delta < -FEEDER_CPR / 2) delta += FEEDER_CPR;
         s_feedback.count += delta;
     }
-    s_feedback.last_rx_tick = HAL_GetTick();
     s_feedback.motor = motor;
     s_feedback.valid = true;
 }
@@ -108,14 +129,15 @@ static void launcher_pid_init(void)
 {
     const feeder_param_t p = launcher_debug.feeder.param;
     lib_pid_init(&s_feeder.position_loop, p.position_kp, 0, 0, 0, 0, 0, 0,
-                 -1000, 1000, 0);
+                 -p.max_speed, p.max_speed, 0);
     lib_pid_init(&s_feeder.speed_loop, p.speed_kp, p.speed_ki, 0, 0, 0, 0, 0,
-                 -16384, 16384, 210);
-    const friction_param_t f = launcher_debug.friction.param;
-    lib_pid_init(&s_left.speed_loop, f.speed_kp, f.speed_ki, 0, 0, 0, 0, 0,
-                 -f.max_current, f.max_current, f.speed_max_iout);
-    lib_pid_init(&s_right.speed_loop, f.speed_kp, f.speed_ki, 0, 0, 0, 0, 0,
-                 -f.max_current, f.max_current, f.speed_max_iout);
+                 -p.max_current, p.max_current, p.speed_max_iout);
+    const friction_param_t left = launcher_debug.friction.left_param;
+    const friction_param_t right = launcher_debug.friction.right_param;
+    lib_pid_init(&s_left.speed_loop, left.speed_kp, left.speed_ki, 0, 0, 0, 0, 0,
+                 -left.max_current, left.max_current, left.speed_max_iout);
+    lib_pid_init(&s_right.speed_loop, right.speed_kp, right.speed_ki, 0, 0, 0, 0, 0,
+                 -right.max_current, right.max_current, right.speed_max_iout);
 }
 
 static void launcher_can_init(void)
@@ -272,7 +294,7 @@ static void feeder_ctrl(feeder_mode_t mode)
     if (!s_launcher_initialized) return;
     const feeder_feedback_t fb = feeder_feedback_update();
     const feeder_param_t p = launcher_debug.feeder.param;
-    if (s_feeder.state == FEEDER_STATE_WINDMILL) feeder_stop();
+    if (s_feeder.state == FEEDER_STATE_SPEED_TEST) feeder_stop();
     feeder_state_update(fb.valid && feeder_param_valid(&p) ? mode : FEEDER_STOP);
     if (s_feeder.state != FEEDER_STATE_STOP) feeder_control_execute(&p);
     feeder_monitor_update(&fb);
@@ -288,10 +310,11 @@ static bool friction_param_valid(const friction_param_t *p)
 }
 
 static friction_monitor_t friction_wheel_update(friction_motor_t *wheel,const drv_motor_data_t *fb,
-                                                const friction_param_t *p,float ref, bool enabled)
+                                                const friction_param_t *p,float speed_rad_s, bool enabled)
 {
     lib_pid_t *pid = &wheel->speed_loop;
     const float actual = lib_rpm_to_rad_s(fb->speed);
+    const float ref = enabled ? lib_clamp(speed_rad_s, -p->max_speed, p->max_speed) : 0.0f;
     if (enabled) {
         pid->kp = p->speed_kp;
         pid->ki = p->speed_ki;
@@ -318,16 +341,17 @@ static void friction_ctrl(float speed_rad_s)
     const friction_feedback_t right = s_right.feedback;
     __set_PRIMASK(irq);
 
-    const friction_param_t p = launcher_debug.friction.param;
+    const friction_param_t left_param = launcher_debug.friction.left_param;
+    const friction_param_t right_param = launcher_debug.friction.right_param;
     const bool enabled = left.valid && right.valid && isfinite(speed_rad_s) &&
-                         speed_rad_s != 0.0f && friction_param_valid(&p);
-    const float ref = enabled ? lib_clamp(speed_rad_s, -p.max_speed, p.max_speed) : 0.0f;
+                         speed_rad_s != 0.0f && friction_param_valid(&left_param) &&
+                         friction_param_valid(&right_param);
 
     /* 镜像安装，反馈保留电机原始符号，左右积分独立。 */
     launcher_debug.friction.left_monitor =
-        friction_wheel_update(&s_left, &left.motor, &p, ref, enabled);
+        friction_wheel_update(&s_left, &left.motor, &left_param, speed_rad_s, enabled);
     launcher_debug.friction.right_monitor =
-        friction_wheel_update(&s_right, &right.motor, &p, -ref, enabled);
+        friction_wheel_update(&s_right, &right.motor, &right_param, -speed_rad_s, enabled);
 }
 
 void launcher_ctrl(feeder_mode_t feeder_mode, float friction_speed_rad_s)
@@ -336,57 +360,27 @@ void launcher_ctrl(feeder_mode_t feeder_mode, float friction_speed_rad_s)
     friction_ctrl(friction_speed_rad_s);
 }
 
-static friction_monitor_t small_windmill_update(friction_motor_t *wheel,
-                                                 const friction_feedback_t *feedback,
-                                                 const friction_param_t *param,
-                                                 float requested_speed, bool enabled)
-{
-    enabled = enabled && feedback->valid &&
-              HAL_GetTick() - feedback->last_rx_tick < WINDMILL_FEEDBACK_TIMEOUT_MS &&
-              isfinite(requested_speed) && requested_speed != 0.0f;
-    const float target = enabled ? lib_clamp(requested_speed, -param->max_speed,
-                                             param->max_speed) : 0.0f;
-    return friction_wheel_update(wheel, &feedback->motor, param, target, enabled);
-}
-
-static void small_windmills_ctrl(uint8_t enabled)
-{
-    const uint32_t irq = __get_PRIMASK();
-    __disable_irq();
-    const friction_feedback_t left = s_left.feedback;
-    const friction_feedback_t right = s_right.feedback;
-    __set_PRIMASK(irq);
-
-    const friction_param_t param = launcher_debug.friction.param;
-    const bool run = enabled == 1U && friction_param_valid(&param);
-    launcher_debug.friction.left_monitor =
-        small_windmill_update(&s_left, &left, &param, param.left_target_speed_rad_s, run);
-    launcher_debug.friction.right_monitor =
-        small_windmill_update(&s_right, &right, &param, param.right_target_speed_rad_s, run);
-}
-
-void launcher_windmill_ctrl(uint8_t main_enabled, uint8_t small_enabled)
+#if ARMORED_FEEDER_TEST_ENABLE
+void launcher_speed_test(float feeder_speed_rad_s, float friction_speed_rad_s)
 {
     if (!s_launcher_initialized) return;
-    small_windmills_ctrl(small_enabled);
+    friction_ctrl(friction_speed_rad_s);
     const feeder_feedback_t fb = feeder_feedback_update();
-    feeder_param_t param = launcher_debug.feeder.param;
-    param.max_current = (float)param.windmill_current_limit;
-    const float target_speed = param.test_speed_rad_s;
-    if (main_enabled != 1U || !fb.valid ||
-        HAL_GetTick() - fb.last_rx_tick >= WINDMILL_FEEDBACK_TIMEOUT_MS ||
-        !isfinite(target_speed) || target_speed == 0.0f ||
-        !feeder_speed_param_valid(&param)) {
+    const feeder_param_t p = launcher_debug.feeder.param;
+    if (!fb.valid || !isfinite(feeder_speed_rad_s) || feeder_speed_rad_s == 0.0f ||
+        !feeder_speed_param_valid(&p)) {
         feeder_stop();
     } else {
-        if (s_feeder.state != FEEDER_STATE_WINDMILL) feeder_stop();
-        s_feeder.state = FEEDER_STATE_WINDMILL;
+        /* 仅进入时清除原目标和积分，连续调速时保留 PI 状态。 */
+        if (s_feeder.state != FEEDER_STATE_SPEED_TEST) feeder_stop();
+        s_feeder.state = FEEDER_STATE_SPEED_TEST;
         s_feeder.target_angle = s_feeder.actual_angle;
-        s_feeder.target_speed = lib_clamp(target_speed, -param.max_speed, param.max_speed);
-        feeder_speed_execute(&param);
+        s_feeder.target_speed = lib_clamp(feeder_speed_rad_s, -p.max_speed, p.max_speed);
+        feeder_speed_execute(&p);
     }
     feeder_monitor_update(&fb);
 }
+#endif
 
 void launcher_frame_send_currents(void)
 {

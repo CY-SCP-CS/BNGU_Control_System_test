@@ -41,7 +41,7 @@
 
 #define DM_JOINT_LENGTH 136.0f  // 关节转轴与轮轴之间的垂直轴间距，mm；不是电机轴向安装距离
 
-#define GRAVITY_ARMORED 100    //先乱给一个100N重力
+#define GRAVITY_ARMORED 324.0f    //用实测的电机扭矩估算的
 
 /* 云台板 CAN2 龙门架 M3508，伸缩和升降共用 0x200 电流帧。 */
 #define EXTENSION_MOTOR_L_FEEDBACK_ID      0x202U

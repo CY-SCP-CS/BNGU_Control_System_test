@@ -10,6 +10,7 @@
 #include <math.h>
 
 #define HERO_YAW_QUERY_CAN_ID       0x141U
+#define YAW_FORCE_ZERO_CURRENT      0U  // 1：跳过上电回中，所有 Yaw 电流指令置零，保留反馈
 #define GIMBAL_CTRL_PERIOD_TICKS    4U
 #define GIMBAL_CTRL_DT              (GIMBAL_CTRL_PERIOD_TICKS * 0.001f)
 #define PITCH_DEG_PER_COUNT         (360.0f / 8192.0f)
@@ -26,13 +27,10 @@
 #else
 #error "Invalid GM6020 Pitch feedback ID"
 #endif
-#ifndef GIMBAL_PITCH_VOFA_ENABLE
-#define GIMBAL_PITCH_VOFA_ENABLE    1
-#endif
 
 #define PITCH_SOFT_MIN_COUNT        ((float)HERO_PITCH_TOP_COUNT)
 #define PITCH_SOFT_MAX_COUNT        ((float)HERO_PITCH_BOTTOM_COUNT)
-#define YAW_ZERO_COUNT              1230
+#define YAW_ZERO_COUNT              30141
 #define YAW_LIMIT_CDEG              4500.0f  // 相对机械中心 ±45°
 /* 仅用于世界系。默认编码器递增与车体正偏航同向，LK 速度与编码器同向，需实机核对。 */
 #define YAW_ENCODER_SIGN            1.0f
@@ -116,7 +114,7 @@ static uint32_t s_attitude_update_tick;  // 仅在完成欧拉角解算后更新
 static uint8_t s_gimbal_ticks;
 static const float yaw_cdeg_per_count = 36000.0f / 65536.0f;
 
-/* 行程跨过 65535 → 0，统一用相对中心的有符号最短偏移。 */
+/* 按编码器单圈回绕计算相对中心的有符号最短偏移。 */
 static float yaw_relative_cdeg(uint16_t angle)
 {
     int32_t delta = (int32_t)angle - YAW_ZERO_COUNT;
@@ -272,7 +270,7 @@ static void armored_gimbal_axis_pid_init(void)
 static uint8_t app_gimbal_yaw_send(int16_t current)
 {
     uint8_t frame[8];
-    drv_motor_set_lk(frame, current);
+    drv_motor_set_lk(frame, YAW_FORCE_ZERO_CURRENT ? 0 : current);
     return bsp_can_tx(&hcan2, HERO_YAW_QUERY_CAN_ID, frame);
 }
 
@@ -602,6 +600,10 @@ void app_armored_gimbal_yaw_home(void)
 {
     armored_gimbal_axis_pid_init();
     bsp_can_rx_reg(&hcan2, HERO_YAW_FEEDBACK_ID, armored_gimbal_feedback);
+    if (YAW_FORCE_ZERO_CURRENT) {
+        (void)app_gimbal_yaw_send(0);
+        return;
+    }
 
     uint8_t frame[8];
     const float target_cdeg = 0.0f;
@@ -631,8 +633,7 @@ void app_armored_gimbal_yaw_home(void)
         __set_PRIMASK(irq_state);
         if (sequence == received) {
             settled_frames = 0U;
-            drv_motor_set_lk(frame, 0);
-            bsp_can_tx(&hcan2, HERO_YAW_QUERY_CAN_ID, frame);
+            (void)app_gimbal_yaw_send(0);
             continue;
         }
         sequence = received;
@@ -649,11 +650,9 @@ void app_armored_gimbal_yaw_home(void)
             target_speed, (float)feedback.speed, GIMBAL_CTRL_DT);
 
         const float current = lib_clamp(output, -YAW_HOME_CURRENT_LIMIT, YAW_HOME_CURRENT_LIMIT);
-        drv_motor_set_lk(frame, settled ? 0 : yaw_limit_current(actual_cdeg, current));
-        bsp_can_tx(&hcan2, HERO_YAW_QUERY_CAN_ID, frame);
+        (void)app_gimbal_yaw_send(settled ? 0 : yaw_limit_current(actual_cdeg, current));
     }
-    drv_motor_set_lk(frame, 0);
-    bsp_can_tx(&hcan2, HERO_YAW_QUERY_CAN_ID, frame);
+    (void)app_gimbal_yaw_send(0);
 }
 
 static void armored_gimbal_update_imu(void)

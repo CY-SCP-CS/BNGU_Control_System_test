@@ -295,7 +295,7 @@ void app_armored_ctrl_init(drv_imu_t *imu)
     s_ctrl.target_vx = 0.0f;
     s_ctrl.target_vy = 0.0f;
     s_ctrl.target_wz = 0.0f;
-    s_ctrl.normal_vmc.target_height_mm = 0.0f; //这个后面再改
+    s_ctrl.normal_vmc.target_height_mm = 73.5f;
     s_ctrl.normal_vmc.target_pitch_deg = 0.0f;
     s_ctrl.normal_vmc.target_roll_deg = 0.0f;
 
