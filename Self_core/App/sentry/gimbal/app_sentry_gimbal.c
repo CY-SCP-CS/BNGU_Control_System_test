@@ -79,6 +79,7 @@ static app_sentry_gimbal_yaw_lat_ff_t s_yaw_lat_ff = {
     .limit_small = SENTRY_YAW_LAT_FF_LIMIT_SMALL,
 };
 static uint16_t s_pitch_ff_mute_ms;
+static uint16_t s_yaw_lat_ff_mute_ms;
 static uint16_t s_vqf_fire_hold_ms;
 static app_sentry_gimbal_command_state_t s_command_state;
 static app_sentry_gimbal_chassis_state_t s_chassis_state = {
@@ -327,6 +328,24 @@ void app_gimbal_ahrs_update(float dt)
     has_new_snapshot = drv_imu_port_snapshot_update(s_sampling.instance);
     drv_imu_port_async_start();
     if (has_new_snapshot) {
+        drv_imu_data_convert(s_sampling.instance);
+        if (s_startup.is_ready) {
+            drv_imu_real_t body_gyro = {0};
+            drv_imu_real_t body_acc = {0};
+            drv_imu_get_body_gyro(s_sampling.instance, &body_gyro);
+            drv_imu_get_body_acc(s_sampling.instance, &body_acc);
+            const float acc_norm = sqrtf(body_acc.x * body_acc.x
+                + body_acc.y * body_acc.y + body_acc.z * body_acc.z);
+            if ((isfinite(body_gyro.z)
+                 && fabsf(body_gyro.z) > SENTRY_VQF_MANEUVER_GYRO_Z_RAD_S)
+                || (isfinite(acc_norm)
+                    && fabsf(acc_norm - 1.0f) > SENTRY_VQF_MANEUVER_ACC_ERR_G)
+                || (s_yaw_lat_ff.dynamic_lpf.initialized
+                    && isfinite(s_yaw_lat_ff.dynamic_lpf.out)
+                    && fabsf(s_yaw_lat_ff.dynamic_lpf.out) > SENTRY_VQF_MANEUVER_LAT_ACC_G)) {
+                s_vqf_fire_hold_ms = SENTRY_VQF_FIRE_HOLD_MS;
+            }
+        }
         if (s_sampling.instance->algorithm == DRV_IMU_ALGO_VQF) {
             const float target_tau = (s_vqf_fire_hold_ms > 0U)
                 ? SENTRY_VQF_TAU_ACC_FIRE : SENTRY_VQF_TAU_ACC_NORMAL;
@@ -334,7 +353,6 @@ void app_gimbal_ahrs_update(float dt)
                 (void)drv_imu_vqf_set_tau_acc(s_sampling.instance, target_tau);
             }
         }
-        drv_imu_data_convert(s_sampling.instance);
         drv_imu_update(s_sampling.instance, s_sampling.ahrs_elapsed_s);
         drv_mag_snapshot_t mag;
         uint32_t now_ms = bsp_tim_get_tick_ms();
@@ -611,10 +629,13 @@ static void pid_init_all(void)
                  SENTRY_GIMBAL_S_YAW_MAX_IOUT);
     lib_pid_set_integral_separation(&s_pid_yaw_small, SENTRY_GIMBAL_S_YAW_I_DEADBAND_RAD,
                                     SENTRY_GIMBAL_S_YAW_I_SEP_LOW_RAD, SENTRY_GIMBAL_S_YAW_I_SEP_HIGH_RAD);
-    /* 基于 J_p≈118 LSB·s²/rad 与 45 Hz 结构红线计算：16×16 Hz 低通 + kp=34000/ki=10000/kd=1900，
-     * 将 3~5 Hz 阻尼提高 +65%、峰值抗扰柔度压低 48%，同时 35~45 Hz 高频增益反降 12%~18%。 */
-    lib_pid_init(&s_pid_pitch, 34000.0f, 10000.0f, 1900.0f, 4200.0f, 0.0f,
-                 6000.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 3000.0f);
+    /* 阶段 2B Pitch 校准：15×15 Hz 双级低通 + kp=42000/ki=20000/kd=2200/kff_g=4350/kff_y=1600，
+     * 对齐实测重力均衡(4166~4526 中值)、45 Hz 增益 220 < 红线、补齐速度前馈压低扫俯仰滞后。 */
+    lib_pid_init(&s_pid_pitch, SENTRY_GIMBAL_PITCH_KP, SENTRY_GIMBAL_PITCH_KI, SENTRY_GIMBAL_PITCH_KD,
+                 SENTRY_GIMBAL_PITCH_KFF_G, SENTRY_GIMBAL_PITCH_KFF_SPEED,
+                 SENTRY_GIMBAL_PITCH_MAX_FF_G, SENTRY_GIMBAL_PITCH_MAX_FF_SPEED,
+                 DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX,
+                 SENTRY_GIMBAL_PITCH_MAX_IOUT);
     lib_pid_set_integral_separation(&s_pid_pitch, SENTRY_GIMBAL_I_DEADBAND_RAD,
                                     SENTRY_GIMBAL_I_SEP_LOW_RAD, SENTRY_GIMBAL_I_SEP_HIGH_RAD);
     lib_lpf_init(&s_pid_pitch.speed_lpf, SENTRY_GIMBAL_PITCH_SPEED_LPF_HZ);
@@ -775,6 +796,7 @@ static void gimbal_reset(void)
     s_yaw_lat_ff.current_large = 0.0f;
     s_yaw_lat_ff.current_small = 0.0f;
     s_pitch_ff_mute_ms = 0U;
+    s_yaw_lat_ff_mute_ms = 0U;
     s_vqf_fire_hold_ms = 0U;
     if (s_sampling.instance && s_sampling.instance->algorithm == DRV_IMU_ALGO_VQF
         && s_sampling.instance->vqf_config.tau_acc != SENTRY_VQF_TAU_ACC_NORMAL) {
@@ -877,6 +899,10 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
     s_command_state.yaw_tar_angle += s_command_state.data.yaw_tar_speed * 0.001f;
     s_command_state.pitch_tar_angle += s_command_state.data.pitch_tar_speed * 0.001f;
     s_command_state.yaw_tar_angle = lib_rad_norm(s_command_state.yaw_tar_angle);
+    const float yaw_lead = lib_clamp(
+        lib_get_shortest_path(s_command_state.yaw_tar_angle, s_pose.euler.yaw),
+        -SENTRY_GIMBAL_YAW_LEAD_MAX_RAD, SENTRY_GIMBAL_YAW_LEAD_MAX_RAD);
+    s_command_state.yaw_tar_angle = lib_rad_norm(s_pose.euler.yaw + yaw_lead);
 }
 
 static void gimbal_scan_update(void)
@@ -1102,11 +1128,23 @@ static void imu_fusion(void)
     }
 
     const float acc_x_raw = body_acc.x;
+    const float acc_norm = sqrtf(body_acc.x * body_acc.x
+        + body_acc.y * body_acc.y + body_acc.z * body_acc.z);
+    if ((isfinite(body_gyro.z)
+         && fabsf(body_gyro.z) > SENTRY_YAW_LAT_FF_MUTE_GYRO_Z_RAD_S)
+        || (isfinite(s_command_state.data.yaw_tar_speed)
+            && fabsf(s_command_state.data.yaw_tar_speed) > SENTRY_YAW_LAT_FF_MUTE_TAR_SPEED_RAD_S)
+        || (isfinite(acc_norm)
+            && fabsf(acc_norm - 1.0f) > SENTRY_YAW_LAT_FF_MUTE_ACC_ERR_G)) {
+        s_yaw_lat_ff_mute_ms = SENTRY_YAW_LAT_FF_MUTE_HOLD_MS;
+    } else if (s_yaw_lat_ff_mute_ms > 0U) {
+        s_yaw_lat_ff_mute_ms--;
+    }
     if (!isfinite(acc_x_raw)) {
         s_yaw_lat_ff.current_large = 0.0f;
         s_yaw_lat_ff.current_small = 0.0f;
-    } else if (s_pitch_ff_mute_ms > 0U) {
-        /* 连发及余震期间冻结慢基线并屏蔽前馈，防止后坐力震动窜入双 Yaw。 */
+    } else if (s_pitch_ff_mute_ms > 0U || s_yaw_lat_ff_mute_ms > 0U) {
+        /* 开火、猛甩头、急反打或撞击期间冻结慢基线并屏蔽前馈，防止正反馈弹射与乒乓反弹。 */
         const float lat_bias = s_yaw_lat_ff.bias_lpf.initialized
             ? s_yaw_lat_ff.bias_lpf.out : acc_x_raw;
         (void)lib_lpf_update(&s_yaw_lat_ff.dynamic_lpf, acc_x_raw - lat_bias, 0.001f);
@@ -1291,10 +1329,11 @@ static void yaw_pid_control(void)
     float yaw_cur_angle = s_pose.euler.yaw;
     float small_yaw_cur_angle = SENTRY_GIMBAL_S_YAW_DIR * lib_enc13_relative_rad(
         s_motor_state.feedback[MOTOR_YAW_S].angle, SENTRY_GIMBAL_S_YAW_ZERO);
-    float small_yaw_tar_angle = yaw_cur_angle + lib_get_shortest_path(
+    const float small_yaw_err = lib_get_shortest_path(
         s_command_state.yaw_tar_angle, yaw_cur_angle);
-    float large_yaw_tar_angle = yaw_cur_angle + lib_get_shortest_path(
-        lib_rad_norm(s_command_state.yaw_tar_angle + small_yaw_cur_angle), yaw_cur_angle);
+    float small_yaw_tar_angle = yaw_cur_angle + small_yaw_err;
+    /* 大 yaw 误差 = 视线最短误差 + 小 yaw 机械关节角（不二次绕回 ±π，防止 |small_err + sJ| > 180° 时大 yaw 反向暴走）。 */
+    float large_yaw_tar_angle = yaw_cur_angle + small_yaw_err + small_yaw_cur_angle;
     float small_yaw_cur_speed = SENTRY_GIMBAL_S_YAW_DIR * lib_rpm_to_rad_s(
         (float)s_motor_state.feedback[MOTOR_YAW_S].speed);
 #if SENTRY_YAW_ALGORITHM != SENTRY_YAW_ALGO_PID
@@ -1352,8 +1391,10 @@ static void yaw_pid_control(void)
         large_yaw_current = lib_pid_pos_calc(
             &s_pid_yaw_large, large_yaw_tar_angle, yaw_cur_angle,
             0.0f, yaw_ff_speed, large_yaw_ground_speed, 0.001f);
-        large_yaw_current += s_yaw_lat_ff.current_large;
-        small_yaw_current += s_yaw_lat_ff.current_small;
+        if (fabsf(yaw_ff_speed) <= SENTRY_YAW_LAT_FF_MUTE_TAR_SPEED_RAD_S) {
+            large_yaw_current += s_yaw_lat_ff.current_large;
+            small_yaw_current += s_yaw_lat_ff.current_small;
+        }
         s_yaw_lq.raw[0] = large_yaw_current;
         s_yaw_lq.raw[1] = small_yaw_current;
     }
@@ -1936,15 +1977,23 @@ static void gimbal_vofa_send(void)
 #endif
 #endif
 #elif SENTRY_GIMBAL_VOFA_MODE == 1
-    data[0] = lib_rad_to_deg(s_command_state.pitch_tar_angle);
-    data[1] = lib_rad_to_deg(s_pose.euler.pitch);
-    data[2] = lib_rad_to_deg(s_command_state.pitch_tar_angle - s_pose.euler.pitch);
-    data[3] = s_pitch_vofa.integral;
-    data[4] = s_pitch_ff.current;
-    data[5] = lib_rad_to_deg(s_pose.euler.pitch);
-    data[6] = (float)s_motor_state.current[MOTOR_PITCH];
-    data[7] = (float)s_motor_state.feedback[MOTOR_PITCH].current;
-    data[8] = s_motor_state.pitch_cur_speed;
+    drv_imu_real_t acc = {0};
+    drv_imu_real_t gyro = {0};
+    float vqf_tau_acc = 0.0f;
+    if (s_sampling.instance) {
+        drv_imu_get_body_acc(s_sampling.instance, &acc);
+        drv_imu_get_body_gyro(s_sampling.instance, &gyro);
+        vqf_tau_acc = s_sampling.instance->vqf_config.tau_acc;
+    }
+    data[0] = lib_rad_to_deg(s_command_state.pitch_tar_angle);                      // I0: Pitch 目标角 (°)
+    data[1] = lib_rad_to_deg(s_pose.euler.pitch);                                   // I1: Pitch 实际角 (°)
+    data[2] = lib_rad_to_deg(s_command_state.pitch_tar_angle - s_pose.euler.pitch); // I2: Pitch 误差 (°)
+    data[3] = s_pitch_vofa.integral;                                                // I3: Pitch 积分电流
+    data[4] = vqf_tau_acc;                                                          // I4: VQF 当前 tau_acc (3 或 30 s)
+    data[5] = gyro.z;                                                               // I5: IMU Yaw 角速度 (rad/s)
+    data[6] = (float)s_motor_state.current[MOTOR_PITCH];                            // I6: Pitch 命令电流
+    data[7] = sqrtf(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);                 // I7: IMU 加速度模长 (g)
+    data[8] = s_motor_state.pitch_cur_speed;                                        // I8: Pitch 滤波关节角速度 (rad/s)
 #elif SENTRY_GIMBAL_VOFA_MODE == 2
     const float small_yaw_rad = SENTRY_GIMBAL_S_YAW_DIR * lib_enc13_relative_rad(
         s_motor_state.feedback[MOTOR_YAW_S].angle, SENTRY_GIMBAL_S_YAW_ZERO);

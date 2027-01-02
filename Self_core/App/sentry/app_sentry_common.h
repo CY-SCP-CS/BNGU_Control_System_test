@@ -79,15 +79,24 @@ typedef struct {
 #define SENTRY_GIMBAL_S_YAW_MECH_LIMIT  (50.0f * LIB_PI / 180.0f) // 小 yaw 机械极限，rad。
 #define SENTRY_GIMBAL_S_YAW_LIMIT       (SENTRY_GIMBAL_S_YAW_MECH_LIMIT - 5.0f * LIB_PI / 180.0f) // 小 yaw 软件工作边界，rad。
 #define SENTRY_GIMBAL_S_YAW_SOFT_ZONE   (10.0f * LIB_PI / 180.0f) // 小 yaw 进入软件边界前的减速区，rad。
-#define SENTRY_GIMBAL_S_YAW_BRAKE_GAIN  1500.0f                   // 小 yaw 边界速度制动，电流/(rad/s)。
+#define SENTRY_GIMBAL_S_YAW_BRAKE_GAIN  2500.0f                   // 小 yaw 边界速度制动，电流/(rad/s)（6.5 rad/s 外冲在 45° 满额制动，防反打砸 50° 硬限位）。
 #define SENTRY_GIMBAL_PITCH_MIN         (-35.0f * LIB_PI / 180.0f) // 对地 pitch 目标下限，rad。
 #define SENTRY_GIMBAL_PITCH_MAX         (25.0f * LIB_PI / 180.0f)  // 对地 pitch 目标上限，rad。
 #define SENTRY_GIMBAL_PITCH_JOINT_MIN   (-35.0f * LIB_PI / 180.0f) // 相对编码器机械零位的关节下限，rad。
 #define SENTRY_GIMBAL_PITCH_JOINT_MAX   (25.0f * LIB_PI / 180.0f)  // 相对编码器机械零位的关节上限，rad。
 #define SENTRY_GIMBAL_PITCH_SOFT_ZONE   (5.0f * LIB_PI / 180.0f)   // pitch 软限位减速区，rad。
-#define SENTRY_GIMBAL_PITCH_SPEED_LPF_HZ 16.0f // pitch 双级速度低通截止频率，Hz（16×16 Hz 压低 35~45 Hz 增益 12%~18%，支撑 kd=1900 压 3.5 Hz 点头）。
+#define SENTRY_GIMBAL_PITCH_SPEED_LPF_HZ 15.0f // pitch 双级速度低通截止频率，Hz（15×15 Hz，45 Hz 增益 220 < 红线 259，支撑 kp=42000/kd=2200）。
 #define SENTRY_PITCH_FF_FIRE_MUTE_MS     150U  // 开火及停火余震期间屏蔽 pitch 加速度前馈时长，ms。
-#define SENTRY_GIMBAL_I_DEADBAND_RAD     (0.12f * LIB_PI / 180.0f) // pitch 积分微死区，rad（防粘滑微震）。
+/* 阶段 2B Pitch 参数校准（基于 95.7 s 辨识：J_p=118.4, B_visc≈300, 重力均衡 4166~4526 中值 4350）。 */
+#define SENTRY_GIMBAL_PITCH_KP           42000.0f // pitch 比例增益（+23.5% 刚度，f_n=3.00 Hz）。
+#define SENTRY_GIMBAL_PITCH_KI           20000.0f // pitch 积分增益（保持 f_i=0.076 Hz，破静摩擦快 25%）。
+#define SENTRY_GIMBAL_PITCH_KD           2200.0f  // pitch 阻尼增益（ζ=0.558，45 Hz 双级低通增益 220.0）。
+#define SENTRY_GIMBAL_PITCH_KFF_G        4350.0f  // pitch 重力前馈（对齐实测 4166~4526 中值，消除 2 s 爬行）。
+#define SENTRY_GIMBAL_PITCH_KFF_SPEED    1600.0f  // pitch 目标角速度前馈（约 0.64*(kd+B_visc)，压低扫俯仰滞后 ~65%）。
+#define SENTRY_GIMBAL_PITCH_MAX_FF_G     6000.0f  // pitch 重力前馈限幅。
+#define SENTRY_GIMBAL_PITCH_MAX_FF_SPEED 4000.0f  // pitch 目标速度前馈电流限幅。
+#define SENTRY_GIMBAL_PITCH_MAX_IOUT     3000.0f  // pitch 积分限幅。
+#define SENTRY_GIMBAL_I_DEADBAND_RAD     (0.06f * LIB_PI / 180.0f) // pitch 积分微死区，rad（大于单格 0.044°，防粘滑微震）。
 #define SENTRY_GIMBAL_I_SEP_LOW_RAD      (1.0f  * LIB_PI / 180.0f) // pitch 全速积分误差上限，rad。
 #define SENTRY_GIMBAL_I_SEP_HIGH_RAD     (3.0f  * LIB_PI / 180.0f) // pitch 停止积分误差下限，rad。
 /* 阶段 1 双 Yaw 独立 PID、速度前馈与积分分离参数（消除大 yaw 5°~7.7° 卡死与小 yaw 9~13 s 龟爬）。 */
@@ -117,6 +126,11 @@ typedef struct {
 #define SENTRY_YAW_LAT_FF_GAIN_SMALL     3000.0f  // 小 yaw 横向加速度前馈增益，电流/g。
 #define SENTRY_YAW_LAT_FF_LIMIT_LARGE    10000.0f // 大 yaw 横向加速度前馈限幅（覆盖 0.58 g 持续横移）。
 #define SENTRY_YAW_LAT_FF_LIMIT_SMALL    3000.0f  // 小 yaw 横向加速度前馈限幅。
+#define SENTRY_YAW_LAT_FF_MUTE_HOLD_MS       250U  // 猛甩头/反打/撞击后横向加速度前馈静默保持时长，ms（覆盖 160 ms 反打过零）。
+#define SENTRY_YAW_LAT_FF_MUTE_GYRO_Z_RAD_S  1.0f  // 触发静默的 yaw 角速度阈值，rad/s（横移实测 <=0.20 rad/s，5 倍裕度）。
+#define SENTRY_YAW_LAT_FF_MUTE_TAR_SPEED_RAD_S 1.0f // 触发静默的遥控目标角速度阈值，rad/s（反打瞬间 0 ms 提前静默）。
+#define SENTRY_YAW_LAT_FF_MUTE_ACC_ERR_G     0.80f // 触发静默的撞击过载阈值 |acc_norm-1|，g（横移 <=0.71 g，撞击 >=1.42 g）。
+#define SENTRY_GIMBAL_YAW_LEAD_MAX_RAD       (60.0f * LIB_PI / 180.0f) // 遥控速度模式 yaw 目标最大超前角（40° 即满饱和，60° 留 1.5 倍裕度且永不越 ±180°）。
 #define SENTRY_GIMBAL_YAW_TAR_SPEED_MAX 5.0f // yaw 最大目标角速度，rad/s。
 #define SENTRY_GIMBAL_PITCH_TAR_SPEED_MAX 5.0f // pitch 最大目标角速度，rad/s。
 
@@ -126,6 +140,9 @@ typedef struct {
 #define SENTRY_VQF_TAU_ACC_NORMAL         3.0f  // 正常态 VQF 加速度计修正时间常数，s。
 #define SENTRY_VQF_TAU_ACC_FIRE           30.0f // 连发期间 VQF 加速度计修正时间常数，s（将 6 s 后坐力漂移压到 < 0.05°）。
 #define SENTRY_VQF_FIRE_HOLD_MS           300U  // 停火后保持长 tau_acc 的余震时长，ms。
+#define SENTRY_VQF_MANEUVER_GYRO_Z_RAD_S  1.5f  // 猛甩头触发长 tau_acc 的 yaw 角速度阈值，rad/s（约 86°/s）。
+#define SENTRY_VQF_MANEUVER_ACC_ERR_G     0.10f // 加速度模长偏离 1 g 触发阈值，g（覆盖 >=0.46 g 水平加速与 >=0.1 g 冲击）。
+#define SENTRY_VQF_MANEUVER_LAT_ACC_G     0.15f // 去基线横向加速度触发阈值，g（覆盖 0.15 g 以上纯横移，无静态坡度误触发）。
 
 /* CAN 模式下的最低优先级自动巡扫，角度和角速度单位均为 rad、rad/s。 */
 #define SENTRY_GIMBAL_SCAN_ENABLE       1U
