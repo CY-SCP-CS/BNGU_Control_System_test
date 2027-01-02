@@ -87,9 +87,36 @@ typedef struct {
 #define SENTRY_GIMBAL_PITCH_SOFT_ZONE   (5.0f * LIB_PI / 180.0f)   // pitch 软限位减速区，rad。
 #define SENTRY_GIMBAL_PITCH_SPEED_LPF_HZ 16.0f // pitch 双级速度低通截止频率，Hz（16×16 Hz 压低 35~45 Hz 增益 12%~18%，支撑 kd=1900 压 3.5 Hz 点头）。
 #define SENTRY_PITCH_FF_FIRE_MUTE_MS     150U  // 开火及停火余震期间屏蔽 pitch 加速度前馈时长，ms。
-#define SENTRY_GIMBAL_I_DEADBAND_RAD     (0.12f * LIB_PI / 180.0f) // 云台积分微死区，rad（防 ±0.12° 粘滑微震）。
-#define SENTRY_GIMBAL_I_SEP_LOW_RAD      (1.0f  * LIB_PI / 180.0f) // 云台全速积分误差上限，rad。
-#define SENTRY_GIMBAL_I_SEP_HIGH_RAD     (3.0f  * LIB_PI / 180.0f) // 云台停止积分误差下限，rad。
+#define SENTRY_GIMBAL_I_DEADBAND_RAD     (0.12f * LIB_PI / 180.0f) // pitch 积分微死区，rad（防粘滑微震）。
+#define SENTRY_GIMBAL_I_SEP_LOW_RAD      (1.0f  * LIB_PI / 180.0f) // pitch 全速积分误差上限，rad。
+#define SENTRY_GIMBAL_I_SEP_HIGH_RAD     (3.0f  * LIB_PI / 180.0f) // pitch 停止积分误差下限，rad。
+/* 阶段 1 双 Yaw 独立 PID、速度前馈与积分分离参数（消除大 yaw 5°~7.7° 卡死与小 yaw 9~13 s 龟爬）。 */
+#define SENTRY_GIMBAL_L_YAW_KP           45000.0f                  // 大 yaw 比例增益（+29% 兼顾压低横移惯量偏转）。
+#define SENTRY_GIMBAL_L_YAW_KI           15000.0f                  // 大 yaw 积分增益（5° 滞留 1 s 内破滑环静摩擦）。
+#define SENTRY_GIMBAL_L_YAW_KD           8500.0f                   // 大 yaw 阻尼增益（匹配高 kp 防停转反冲）。
+#define SENTRY_GIMBAL_L_YAW_KFF_SPEED    5500.0f                   // 大 yaw 目标角速度前馈（约 0.65*kd，压低 90°/s 滞后）。
+#define SENTRY_GIMBAL_L_YAW_MAX_FF_SPEED 8000.0f                   // 大 yaw 速度前馈电流限幅。
+#define SENTRY_GIMBAL_L_YAW_MAX_IOUT     5000.0f                   // 大 yaw 积分限幅（覆盖滑环与线束静摩擦）。
+#define SENTRY_GIMBAL_L_YAW_I_DEADBAND_RAD (0.20f * LIB_PI / 180.0f)
+#define SENTRY_GIMBAL_L_YAW_I_SEP_LOW_RAD  (5.0f  * LIB_PI / 180.0f)
+#define SENTRY_GIMBAL_L_YAW_I_SEP_HIGH_RAD (12.0f * LIB_PI / 180.0f)
+#define SENTRY_GIMBAL_S_YAW_KP           36000.0f                  // 小 yaw 比例增益。
+#define SENTRY_GIMBAL_S_YAW_KI           20000.0f                  // 小 yaw 积分增益（0.5° 静差破阻由 ~10 s 压至 <1 s）。
+#define SENTRY_GIMBAL_S_YAW_KD           2400.0f                   // 小 yaw 阻尼增益（按 sqrt(kp) 同步补阻尼）。
+#define SENTRY_GIMBAL_S_YAW_KFF_SPEED    1500.0f                   // 小 yaw 目标角速度前馈（约 0.65*kd）。
+#define SENTRY_GIMBAL_S_YAW_MAX_FF_SPEED 3500.0f                   // 小 yaw 速度前馈电流限幅。
+#define SENTRY_GIMBAL_S_YAW_MAX_IOUT     3000.0f                   // 小 yaw 积分限幅。
+#define SENTRY_GIMBAL_S_YAW_I_DEADBAND_RAD (0.06f * LIB_PI / 180.0f)
+#define SENTRY_GIMBAL_S_YAW_I_SEP_LOW_RAD  (1.5f  * LIB_PI / 180.0f)
+#define SENTRY_GIMBAL_S_YAW_I_SEP_HIGH_RAD (4.0f  * LIB_PI / 180.0f)
+/* 阶段 1B 双 Yaw 横向比力前馈（闭环两点辨识 K_L=+17196、两点闭环插值 K_S=+3000 LSB/g）。 */
+#define SENTRY_YAW_LAT_FF_BIAS_LPF_HZ    0.02f    // 慢基线高通截止频率，Hz（τ≈8 s，保留持续横移、消除零偏）。
+#define SENTRY_YAW_LAT_FF_DYNAMIC_LPF_HZ 10.0f    // 横向加速度低通截止频率，Hz（压制 >30 Hz 机械振铃，相位仍超前 PID）。
+#define SENTRY_YAW_LAT_FF_DEADBAND_G     0.03f    // 软死区，g（>3.5σ 静态噪声，静止输出严格为 0）。
+#define SENTRY_YAW_LAT_FF_GAIN_LARGE     17200.0f // 大 yaw 横向加速度前馈增益，电流/g（正号抵消重心偏心惯量力矩）。
+#define SENTRY_YAW_LAT_FF_GAIN_SMALL     3000.0f  // 小 yaw 横向加速度前馈增益，电流/g。
+#define SENTRY_YAW_LAT_FF_LIMIT_LARGE    10000.0f // 大 yaw 横向加速度前馈限幅（覆盖 0.58 g 持续横移）。
+#define SENTRY_YAW_LAT_FF_LIMIT_SMALL    3000.0f  // 小 yaw 横向加速度前馈限幅。
 #define SENTRY_GIMBAL_YAW_TAR_SPEED_MAX 5.0f // yaw 最大目标角速度，rad/s。
 #define SENTRY_GIMBAL_PITCH_TAR_SPEED_MAX 5.0f // pitch 最大目标角速度，rad/s。
 
@@ -107,6 +134,12 @@ typedef struct {
 #define SENTRY_GIMBAL_SCAN_PITCH_MIN    SENTRY_GIMBAL_PITCH_MIN
 #define SENTRY_GIMBAL_SCAN_PITCH_MAX    SENTRY_GIMBAL_PITCH_MAX
 #define SENTRY_GIMBAL_CAN_POSE_TIMEOUT_MS 200U
+#define SENTRY_CAN_SHOOT_TIMEOUT_MS       200U // 显式正反拨盘必须独立续期。
+#define SENTRY_LAUNCHER_RX_TIMEOUT_MS      20U // 发射电机单路反馈有效期，台架起点。
+#define SENTRY_LAUNCHER_RECOVERY_MS        20U // 三路连续新鲜后才接受停拨确认。
+#ifndef SENTRY_GIMBAL_VOFA_MODE
+#define SENTRY_GIMBAL_VOFA_MODE 2 // 0–4 原通道(2=双Yaw+横移)，5 仲裁保护，6 发射输出，7 姿态诊断。
+#endif
 
 /* 底盘 CAN2 电机反馈和电流帧。 */
 #define SENTRY_CAN_CHASSIS_DRIVE_R  0x201U // 右驱动 M3508 反馈。

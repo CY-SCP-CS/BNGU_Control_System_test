@@ -21,6 +21,7 @@
 // ─── 私有接收状态 ────────────────────────────────
 
 static app_gimbal_comm_rx_t s_rx;
+static uint32_t s_rx_order;
 static volatile uint8_t s_radar_is_pending;
 static volatile uint8_t s_updated_mask;
 static uint8_t s_has_radar_command;
@@ -59,6 +60,16 @@ static void on_radar_cmd(uint32_t std_id, uint8_t *data, uint8_t len)
     s_radar_is_pending = 1;
 }
 
+static void record_pose(uint8_t update)
+{
+    const uint8_t other = (update & APP_GIMBAL_INC_MASK) ? APP_GIMBAL_ABS_MASK : APP_GIMBAL_INC_MASK;
+    if (s_updated_mask & other) s_rx.pose_mixed = 1U;
+    s_rx.pose_tick_ms = bsp_tim_get_tick_ms();
+    s_rx.pose_order = ++s_rx_order;
+    s_rx.pose_seen |= update;
+    s_updated_mask = (uint8_t)((s_updated_mask & ~APP_GIMBAL_POSE_MASK) | update);
+}
+
 static void on_speed_no_shoot(uint32_t std_id, uint8_t *data, uint8_t len)
 {
     (void)std_id;
@@ -71,9 +82,7 @@ static void on_speed_no_shoot(uint32_t std_id, uint8_t *data, uint8_t len)
         return;
     }
     s_rx.speed_no_shoot = cmd;
-    /* 0x121/0x125 共用增量速度目标，只保留最后收到的有效帧。 */
-    s_updated_mask &= (uint8_t)~APP_GIMBAL_COMM_UPDATE_SPEED_SHOOT;
-    s_updated_mask |= APP_GIMBAL_COMM_UPDATE_SPEED_NO_SHOOT;
+    record_pose(APP_GIMBAL_COMM_UPDATE_SPEED_NO_SHOOT);
 }
 
 static void on_angle_no_shoot(uint32_t std_id, uint8_t *data, uint8_t len)
@@ -88,9 +97,7 @@ static void on_angle_no_shoot(uint32_t std_id, uint8_t *data, uint8_t len)
         return;
     }
     s_rx.angle_no_shoot = cmd;
-    /* 0x123/0x127 共用绝对角度目标，只保留最后收到的有效帧。 */
-    s_updated_mask &= (uint8_t)~APP_GIMBAL_COMM_UPDATE_ANGLE_SHOOT;
-    s_updated_mask |= APP_GIMBAL_COMM_UPDATE_ANGLE_NO_SHOOT;
+    record_pose(APP_GIMBAL_COMM_UPDATE_ANGLE_NO_SHOOT);
 }
 
 static void on_speed_shoot(uint32_t std_id, uint8_t *data, uint8_t len)
@@ -105,8 +112,7 @@ static void on_speed_shoot(uint32_t std_id, uint8_t *data, uint8_t len)
         return;
     }
     s_rx.speed_shoot = cmd;
-    s_updated_mask &= (uint8_t)~APP_GIMBAL_COMM_UPDATE_SPEED_NO_SHOOT;
-    s_updated_mask |= APP_GIMBAL_COMM_UPDATE_SPEED_SHOOT;
+    record_pose(APP_GIMBAL_COMM_UPDATE_SPEED_SHOOT);
 }
 
 static void on_angle_shoot(uint32_t std_id, uint8_t *data, uint8_t len)
@@ -121,19 +127,20 @@ static void on_angle_shoot(uint32_t std_id, uint8_t *data, uint8_t len)
         return;
     }
     s_rx.angle_shoot = cmd;
-    s_updated_mask &= (uint8_t)~APP_GIMBAL_COMM_UPDATE_ANGLE_NO_SHOOT;
-    s_updated_mask |= APP_GIMBAL_COMM_UPDATE_ANGLE_SHOOT;
+    record_pose(APP_GIMBAL_COMM_UPDATE_ANGLE_SHOOT);
 }
 
 static void on_shoot_cmd(uint32_t std_id, uint8_t *data, uint8_t len)
 {
     (void)std_id;
     /* 协议规定 DLC=4 */
-    if (len < 4) {
+    if (!data || len < 4) {
         return;
     }
     s_rx.shoot.shoot_switch = data[0];
     s_rx.shoot.retreat      = data[1];
+    s_rx.shoot_tick_ms = bsp_tim_get_tick_ms();
+    s_rx.shoot_order = ++s_rx_order;
     s_updated_mask |= APP_GIMBAL_COMM_UPDATE_SHOOT;
 }
 
@@ -142,6 +149,7 @@ static void on_shoot_cmd(uint32_t std_id, uint8_t *data, uint8_t len)
 void app_gimbal_comm_init(void)
 {
     memset(&s_rx, 0, sizeof(s_rx));
+    s_rx_order = 0U;
     s_radar_is_pending = 0U;
     s_updated_mask = 0U;
     s_has_radar_command = 0U;
@@ -175,6 +183,8 @@ uint8_t app_gimbal_comm_read_rx(app_gimbal_comm_rx_t *rx,
     __disable_irq();
     *rx = s_rx;
     *updated_mask = s_updated_mask;
+    s_rx.pose_mixed = 0U;
+    s_rx.pose_seen = 0U;
     s_updated_mask = 0U;
     __set_PRIMASK(irq_state);
     return 1U;

@@ -50,6 +50,14 @@ volatile app_sentry_gimbal_friction_tune_t g_sentry_friction_tune = {
     .impact_decay = SENTRY_FRICTION_IMPACT_DECAY,
 };
 
+volatile app_sentry_gimbal_yaw_lat_ff_tune_t g_sentry_yaw_lat_ff_tune = {
+    .deadband = SENTRY_YAW_LAT_FF_DEADBAND_G,
+    .gain_large = SENTRY_YAW_LAT_FF_GAIN_LARGE,
+    .gain_small = SENTRY_YAW_LAT_FF_GAIN_SMALL,
+    .limit_large = SENTRY_YAW_LAT_FF_LIMIT_LARGE,
+    .limit_small = SENTRY_YAW_LAT_FF_LIMIT_SMALL,
+};
+
 static app_sentry_velocity_ramp_t s_remote_chassis_ramp;
 static app_sentry_gimbal_motor_state_t s_motor_state;
 static app_sentry_gimbal_pose_t s_pose;
@@ -60,6 +68,15 @@ static app_sentry_gimbal_pitch_ff_t s_pitch_ff = {
     .deadband = 0.05f,
     .gain = 0.0f,
     .limit = 1200.0f,
+};
+static app_sentry_gimbal_yaw_lat_ff_t s_yaw_lat_ff = {
+    .bias_lpf = {.cutoff_hz = SENTRY_YAW_LAT_FF_BIAS_LPF_HZ},
+    .dynamic_lpf = {.cutoff_hz = SENTRY_YAW_LAT_FF_DYNAMIC_LPF_HZ},
+    .deadband = SENTRY_YAW_LAT_FF_DEADBAND_G,
+    .gain_large = SENTRY_YAW_LAT_FF_GAIN_LARGE,
+    .gain_small = SENTRY_YAW_LAT_FF_GAIN_SMALL,
+    .limit_large = SENTRY_YAW_LAT_FF_LIMIT_LARGE,
+    .limit_small = SENTRY_YAW_LAT_FF_LIMIT_SMALL,
 };
 static uint16_t s_pitch_ff_mute_ms;
 static uint16_t s_vqf_fire_hold_ms;
@@ -119,6 +136,7 @@ typedef struct {
 static app_sentry_gimbal_friction_impact_t s_friction_impact[2];
 static uint8_t s_fric_ready;
 static uint16_t s_fric_stop_delay_ticks;
+static app_sentry_launcher_state_t s_launch;
 #if SENTRY_YAW_ID_ENABLE
 #include "identification/app_sentry_yaw_experiment.h"
 static const yaw_experiment_context_t s_yaw_experiment_context={
@@ -142,9 +160,11 @@ static void gimbal_debug_publish(void)
 
     app_sentry_gimbal_debug.pose = s_pose;
     app_sentry_gimbal_debug.pitch_ff = s_pitch_ff;
+    app_sentry_gimbal_debug.yaw_lat_ff = s_yaw_lat_ff;
     app_sentry_gimbal_debug.command = s_command_state;
     app_sentry_gimbal_debug.startup = s_startup;
     app_sentry_gimbal_debug.chassis_tx = s_chassis_tx_stats;
+    app_sentry_gimbal_debug.launcher = s_launch;
     app_sentry_gimbal_debug.pid.yaw_large = s_pid_yaw_large;
     app_sentry_gimbal_debug.pid.yaw_small = s_pid_yaw_small;
     app_sentry_gimbal_debug.yaw_lq = s_yaw_lq;
@@ -174,6 +194,9 @@ static void pid_init_all(void);
 static void gimbal_reset(void);
 /** 清零发射机构电流并复位拨弹轮、摩擦轮 PID。 */
 static void launcher_reset(void);
+static void launcher_fault(uint8_t cause);
+static void launcher_check_feedback(uint32_t now);
+static void launcher_check_can_timeout(uint32_t now);
 
 /** 根据控制源更新云台、底盘和发射机构目标。 */
 static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input);
@@ -245,6 +268,7 @@ void app_sentry_gimbal_init(drv_imu_t *imu)
     s_sampling.is_valid = 0U;
     s_sampling.ahrs_tick_ms = 0U;
     s_motor_state.rx_valid_mask = 0U;
+    memset(&s_launch, 0, sizeof(s_launch));
     s_command_state.can.pose_is_valid = 0U;
     s_command_state.scan.is_active = 0U;
     if (imu) {
@@ -346,6 +370,11 @@ void app_sentry_gimbal_ctrl_1khz(void)
     __disable_irq();
     memcpy(s_motor_state.feedback, s_motor_state.rx, sizeof(s_motor_state.feedback));
     now = bsp_tim_get_tick_ms();
+    s_launch.sample_ms = now;
+    for (uint8_t i = MOTOR_FRIC_L; i < GIMBAL_MOTOR_COUNT; ++i) {
+        s_launch.age_ms[i - MOTOR_FRIC_L] = (s_motor_state.rx_valid_mask & (1U << i))
+            ? now - s_motor_state.rx_tick_ms[i] : UINT32_MAX;
+    }
     pitch_age = (s_motor_state.rx_valid_mask & (1U << MOTOR_PITCH))
         ? now - s_motor_state.rx_tick_ms[MOTOR_PITCH] : 255U;
     for (uint8_t i = 0U; i < GIMBAL_AXIS_COUNT; ++i) {
@@ -358,6 +387,7 @@ void app_sentry_gimbal_ctrl_1khz(void)
     }
     __set_PRIMASK(irq_state);
 
+    launcher_check_feedback(now);
     if (pitch_age > s_pitch_vofa.max_age_ms) {
         s_pitch_vofa.max_age_ms = pitch_age > 255U ? 255U : pitch_age;
     }
@@ -468,11 +498,26 @@ uint8_t app_sentry_gimbal_is_ready(void)
 
 void app_sentry_launcher_ctrl_200hz(void)
 {
-    if (!s_startup.is_ready || s_chassis_state.emergency_stop || SENTRY_YAW_ID_ENABLE) {
+    const uint32_t now = bsp_tim_get_tick_ms();
+    s_launch.disc_target = 0.0f;
+    /* 沿用控制快照，计入采样至输出的时间，不用新时间戳给旧转速续期。 */
+    launcher_check_feedback(now);
+    if (s_chassis_state.input_source == APP_GIMBAL_INPUT_CAN) {
+        launcher_check_can_timeout(now);
+    }
+    const uint8_t keep_wheels = s_launch.fault == LAUNCH_POSE_TIMEOUT
+        && !s_command_state.can.fire_override && s_command_state.data.fire == APP_SENTRY_FIRE_FIR;
+    if (!s_startup.is_ready || s_chassis_state.emergency_stop || SENTRY_YAW_ID_ENABLE
+        || !s_launch.fresh || s_launch.zero_pending || (s_launch.fault && !keep_wheels)) {
         launcher_reset();
-
     } else {
         launch_control();
+    }
+    /* 1 kHz 收到的停止不能被下一个 200 Hz 周期前的新请求吞掉。 */
+    if (s_launch.stop_pending) {
+        s_motor_state.current[MOTOR_DISC] = 0;
+        lib_pid_reset(&s_pid_disc);
+        s_launch.disc_target = 0.0f;
     }
     launcher_can2_tx();
 
@@ -519,10 +564,8 @@ static void on_motor_feedback(uint32_t std_id, uint8_t *data,
         s_motor_state.rx[motor_index].angle = decoded.angle;
         s_motor_state.rx[motor_index].speed = decoded.speed;
         s_motor_state.rx[motor_index].current = decoded.current;
-        if (motor_index < GIMBAL_AXIS_COUNT) {
-            s_motor_state.rx_tick_ms[motor_index] = bsp_tim_get_tick_ms();
-            s_motor_state.rx_valid_mask |= (uint8_t)(1U << motor_index);
-        }
+        s_motor_state.rx_tick_ms[motor_index] = bsp_tim_get_tick_ms();
+        s_motor_state.rx_valid_mask |= (uint8_t)(1U << motor_index);
     }
 }
 
@@ -551,15 +594,23 @@ static void on_chassis_omega_feedback(uint32_t std_id, uint8_t *data,
 static void pid_init_all(void)
 {
     s_pitch_ff.current = 0.0f;
-    /* 双 Yaw 启用梯形积分分离 + 微死区后放开积分破静摩擦（T3 可在 ki=6000~12000, max_iout=2500~3500 细调）。 */
-    lib_pid_init(&s_pid_yaw_large, 35000.0f, 6000.0f, 7300.0f, 0.0f, 0.0f,
-                 0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 2500.0f);
-    lib_pid_set_integral_separation(&s_pid_yaw_large, SENTRY_GIMBAL_I_DEADBAND_RAD,
-                                    SENTRY_GIMBAL_I_SEP_LOW_RAD, SENTRY_GIMBAL_I_SEP_HIGH_RAD);
-    lib_pid_init(&s_pid_yaw_small, 32000.0f, 6000.0f, 2100.0f, 0.0f, 0.0f,
-                 0.0f, 0.0f, DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 2500.0f);
-    lib_pid_set_integral_separation(&s_pid_yaw_small, SENTRY_GIMBAL_I_DEADBAND_RAD,
-                                    SENTRY_GIMBAL_I_SEP_LOW_RAD, SENTRY_GIMBAL_I_SEP_HIGH_RAD);
+    s_yaw_lat_ff.current_large = 0.0f;
+    s_yaw_lat_ff.current_small = 0.0f;
+    /* 阶段 1 双 Yaw 独立积分分离 + 速度前馈：大 yaw 放宽至 5°~12° 破滑环静摩擦，小 yaw 加速收敛。 */
+    lib_pid_init(&s_pid_yaw_large, SENTRY_GIMBAL_L_YAW_KP, SENTRY_GIMBAL_L_YAW_KI, SENTRY_GIMBAL_L_YAW_KD,
+                 0.0f, SENTRY_GIMBAL_L_YAW_KFF_SPEED,
+                 0.0f, SENTRY_GIMBAL_L_YAW_MAX_FF_SPEED,
+                 DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX,
+                 SENTRY_GIMBAL_L_YAW_MAX_IOUT);
+    lib_pid_set_integral_separation(&s_pid_yaw_large, SENTRY_GIMBAL_L_YAW_I_DEADBAND_RAD,
+                                    SENTRY_GIMBAL_L_YAW_I_SEP_LOW_RAD, SENTRY_GIMBAL_L_YAW_I_SEP_HIGH_RAD);
+    lib_pid_init(&s_pid_yaw_small, SENTRY_GIMBAL_S_YAW_KP, SENTRY_GIMBAL_S_YAW_KI, SENTRY_GIMBAL_S_YAW_KD,
+                 0.0f, SENTRY_GIMBAL_S_YAW_KFF_SPEED,
+                 0.0f, SENTRY_GIMBAL_S_YAW_MAX_FF_SPEED,
+                 DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX,
+                 SENTRY_GIMBAL_S_YAW_MAX_IOUT);
+    lib_pid_set_integral_separation(&s_pid_yaw_small, SENTRY_GIMBAL_S_YAW_I_DEADBAND_RAD,
+                                    SENTRY_GIMBAL_S_YAW_I_SEP_LOW_RAD, SENTRY_GIMBAL_S_YAW_I_SEP_HIGH_RAD);
     /* 基于 J_p≈118 LSB·s²/rad 与 45 Hz 结构红线计算：16×16 Hz 低通 + kp=34000/ki=10000/kd=1900，
      * 将 3~5 Hz 阻尼提高 +65%、峰值抗扰柔度压低 48%，同时 35~45 Hz 高频增益反降 12%~18%。 */
     lib_pid_init(&s_pid_pitch, 34000.0f, 10000.0f, 1900.0f, 4200.0f, 0.0f,
@@ -591,9 +642,12 @@ static void pid_init_all(void)
     lib_lpf_init(&s_motor_state.pitch_speed_lpf, SENTRY_GIMBAL_PITCH_SPEED_LPF_HZ);
     lib_lpf_init(&s_pitch_ff.bias_lpf, s_pitch_ff.bias_lpf.cutoff_hz);
     lib_lpf_init(&s_pitch_ff.dynamic_lpf, s_pitch_ff.dynamic_lpf.cutoff_hz);
+    lib_lpf_init(&s_yaw_lat_ff.bias_lpf, s_yaw_lat_ff.bias_lpf.cutoff_hz);
+    lib_lpf_init(&s_yaw_lat_ff.dynamic_lpf, s_yaw_lat_ff.dynamic_lpf.cutoff_hz);
 }
 static void launcher_reset(void)
 {
+    s_launch.disc_target = 0.0f;
     memset(s_friction_impact, 0, sizeof(s_friction_impact));
     s_fric_ready = 0U;
     s_fric_stop_delay_ticks = 0U;
@@ -603,6 +657,92 @@ static void launcher_reset(void)
     lib_pid_reset(&s_pid_disc);
     lib_pid_reset(&s_pid_fric_l);
     lib_pid_reset(&s_pid_fric_r);
+}
+
+static uint8_t disc_requested(uint8_t mode)
+{
+    return mode == APP_SENTRY_FIRE_ON || mode == APP_SENTRY_FIRE_REVERSE;
+}
+
+static void launcher_fault(uint8_t cause)
+{
+    s_launch.fault |= cause;
+    s_launch.history |= cause;
+    s_launch.events |= (uint32_t)cause << LAUNCH_FAULT_SHIFT;
+    s_launch.stop_pending = 1U;
+    /* 仅普通姿态超时保留原预转行为。显式动作失效、冲突、硬件故障直接撤全部输出。 */
+    if (s_launch.fault == LAUNCH_POSE_TIMEOUT && !s_command_state.can.fire_override
+        && s_command_state.data.fire != APP_SENTRY_FIRE_OFF) {
+        s_command_state.data.fire = APP_SENTRY_FIRE_FIR;
+        s_motor_state.current[MOTOR_DISC] = 0;
+        lib_pid_reset(&s_pid_disc);
+        s_launch.disc_target = 0.0f;
+    } else {
+        s_launch.zero_pending = 1U;
+        s_command_state.data.fire = APP_SENTRY_FIRE_OFF;
+        launcher_reset();
+    }
+}
+
+static void launcher_check_feedback(uint32_t now)
+{
+    const uint32_t elapsed = now - s_launch.sample_ms;
+    uint8_t missing = 0U;
+    for (uint8_t i = 0U; i < 3U; ++i) {
+        if (elapsed >= SENTRY_LAUNCHER_RX_TIMEOUT_MS
+            || s_launch.age_ms[i] >= SENTRY_LAUNCHER_RX_TIMEOUT_MS - elapsed) {
+            missing |= (uint8_t)(1U << i);
+        }
+    }
+    if (missing) {
+        s_launch.fresh = 0U;
+        /* 首次等待云台启动时允许电机陆续上线。已就绪后任一失效均闭锁。 */
+        if (s_startup.is_ready && (s_launch.fault & missing) != missing) launcher_fault(missing);
+    } else if (!s_launch.fresh) {
+        s_launch.fresh = 1U;
+        s_launch.fresh_since_ms = now;
+    }
+}
+
+static uint8_t can_pose_fresh(uint32_t now)
+{
+    return s_command_state.can.pose_is_valid
+        && now - s_command_state.can.pose_tick_ms < SENTRY_GIMBAL_CAN_POSE_TIMEOUT_MS;
+}
+
+static void launcher_check_can_timeout(uint32_t now)
+{
+    if (!disc_requested(s_command_state.data.fire)) return;
+    uint8_t cause = 0U;
+    if (!can_pose_fresh(now) || s_command_state.scan.is_active) cause |= LAUNCH_POSE_TIMEOUT;
+    if (s_command_state.can.fire_override
+        && now - s_command_state.can.shoot_tick_ms >= SENTRY_CAN_SHOOT_TIMEOUT_MS) {
+        cause |= LAUNCH_SHOOT_TIMEOUT;
+    }
+    if (cause) launcher_fault(cause);
+}
+
+/* stop_ack 必须来自当前控制源的新停止指令，不能用超时降级产生的 FIR/OFF 解锁。 */
+static void launcher_apply_request(uint32_t now, uint8_t stop_ack)
+{
+    if (s_launch.fault) {
+        if (!stop_ack || s_launch.tx_consecutive || !s_launch.fresh
+            || now - s_launch.fresh_since_ms < SENTRY_LAUNCHER_RECOVERY_MS) return;
+        s_launch.fault = 0U;
+    }
+    if (disc_requested(s_command_state.data.fire) && !disc_requested(s_launch.request)) {
+        s_launch.stop_pending = 1U;
+    }
+    s_command_state.data.fire = s_launch.request;
+}
+
+static void launcher_clear_source(void)
+{
+    memset(&s_command_state.can, 0, sizeof(s_command_state.can));
+    s_launch.request = APP_SENTRY_FIRE_OFF;
+    s_command_state.data.fire = APP_SENTRY_FIRE_OFF;
+    s_launch.stop_pending = 1U;
+    launcher_reset();
 }
 
 static void gimbal_reset(void)
@@ -628,6 +768,12 @@ static void gimbal_reset(void)
     s_pitch_ff.dynamic_lpf.initialized = 0U;
     s_pitch_ff.dynamic_lpf.out = 0.0f;
     s_pitch_ff.current = 0.0f;
+    s_yaw_lat_ff.bias_lpf.initialized = 0U;
+    s_yaw_lat_ff.bias_lpf.out = 0.0f;
+    s_yaw_lat_ff.dynamic_lpf.initialized = 0U;
+    s_yaw_lat_ff.dynamic_lpf.out = 0.0f;
+    s_yaw_lat_ff.current_large = 0.0f;
+    s_yaw_lat_ff.current_small = 0.0f;
     s_pitch_ff_mute_ms = 0U;
     s_vqf_fire_hold_ms = 0U;
     if (s_sampling.instance && s_sampling.instance->algorithm == DRV_IMU_ALGO_VQF
@@ -635,14 +781,12 @@ static void gimbal_reset(void)
         (void)drv_imu_vqf_set_tau_acc(s_sampling.instance, SENTRY_VQF_TAU_ACC_NORMAL);
     }
     s_startup.is_settling = 0U;
-    s_command_state.can.fire_override = 0U;
-    s_command_state.can.pose_is_valid = 0U;
     s_command_state.scan.is_active = 0U;
     yaw_control_reset();
     pitch_pid_reset();
     lib_lpf_init(&s_sampling.yaw_rate_lpf, 25.0f);
     lib_lpf_init(&s_motor_state.pitch_speed_lpf, SENTRY_GIMBAL_PITCH_SPEED_LPF_HZ);
-    launcher_reset();
+    launcher_clear_source();
 }
 static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
 {
@@ -658,11 +802,9 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
 
     if (s_chassis_state.input_source != input->source) {
         s_remote_chassis_ramp = (app_sentry_velocity_ramp_t){0};
-        /* 切换后等待新 CAN 帧；遥控模式则立即按当前 S1 挡位控制发射。 */
+        /* 丢弃切源前的 CAN 快照，上一来源的许可不能跨源使用。 */
         updated_mask = 0U;
-        s_command_state.data.fire = APP_SENTRY_FIRE_OFF;
-        s_command_state.can.fire_override = 0U;
-        s_command_state.can.pose_is_valid = 0U;
+        launcher_clear_source();
         s_command_state.scan.is_active = 0U;
         s_command_state.data.yaw_tar_speed = 0.0f;
         s_command_state.data.pitch_tar_speed = 0.0f;
@@ -670,7 +812,6 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
         s_command_state.pitch_tar_angle = s_pose.euler.pitch;
         yaw_control_reset();
         pitch_pid_reset();
-        launcher_reset();
     }
     s_chassis_state.input_source = input->source;
     s_chassis_state.emergency_stop = (input->source == APP_GIMBAL_INPUT_ESTOP);
@@ -682,13 +823,15 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
         return;
     }
     if (input->source == APP_GIMBAL_INPUT_CAN) {
-        const uint8_t pose_mask = APP_GIMBAL_COMM_UPDATE_SPEED_NO_SHOOT
-                               | APP_GIMBAL_COMM_UPDATE_SPEED_SHOOT
-                               | APP_GIMBAL_COMM_UPDATE_ANGLE_NO_SHOOT
-                               | APP_GIMBAL_COMM_UPDATE_ANGLE_SHOOT;
+        const uint32_t now = bsp_tim_get_tick_ms();
+        /* 先检查旧许可，防止恰在过期边界到达的新 ON 掩盖之前的中断。 */
+        launcher_check_can_timeout(now);
+        if (now - can_rx.pose_tick_ms >= SENTRY_GIMBAL_CAN_POSE_TIMEOUT_MS) {
+            updated_mask &= (uint8_t)~APP_GIMBAL_POSE_MASK;
+        }
         s_command_state.data.yaw_tar_speed = 0.0f;
         s_command_state.data.pitch_tar_speed = 0.0f;
-        if ((updated_mask & pose_mask) != 0U) {
+        if ((updated_mask & APP_GIMBAL_POSE_MASK) != 0U) {
             /* 增量命令从当前实际姿态接管，不能继续累加巡扫的跟踪误差。 */
             if (s_command_state.scan.is_active) {
                 s_command_state.yaw_tar_angle = s_pose.euler.yaw;
@@ -696,20 +839,14 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
                 yaw_control_reset();
                 pitch_pid_reset();
             }
-            s_command_state.can.pose_tick_ms = bsp_tim_get_tick_ms();
+            s_command_state.can.pose_tick_ms = can_rx.pose_tick_ms;
             s_command_state.can.pose_is_valid = 1U;
             s_command_state.scan.is_active = 0U;
         }
         gimbal_apply_can_cmd(&can_rx, updated_mask);
-        if (!s_command_state.can.pose_is_valid
-            || (uint32_t)(bsp_tim_get_tick_ms() - s_command_state.can.pose_tick_ms)
-                >= SENTRY_GIMBAL_CAN_POSE_TIMEOUT_MS) {
-            if (!s_command_state.can.fire_override
-                && s_command_state.data.fire == APP_SENTRY_FIRE_ON) {
-                /* 上位机姿态超时前若正在连发，强制停拨弹并维持摩擦轮预转；
-                 * 不从 FIRE_OFF 切入 FIRE_FIR，避免无小电脑上电巡扫时误转摩擦轮。 */
-                s_command_state.data.fire = APP_SENTRY_FIRE_FIR;
-            }
+        launcher_check_can_timeout(now);
+        if (!can_pose_fresh(now)) {
+            s_command_state.can.pose_is_valid = 0U;
             if (SENTRY_GIMBAL_SCAN_ENABLE && !SENTRY_YAW_ID_ENABLE) {
                 gimbal_scan_update();
             }
@@ -718,7 +855,8 @@ static void gimbal_update_cmd(const app_gimbal_dbus_input_t *input)
     }
 
     s_command_state.data.mode = APP_SENTRY_GIMBAL_MODE_SPEED;
-    s_command_state.data.fire = input->launcher_mode;
+    s_launch.request = input->launcher_mode;
+    launcher_apply_request(bsp_tim_get_tick_ms(), input->launcher_mode == APP_SENTRY_FIRE_OFF);
     s_command_state.data.yaw_tar_speed = -input->yaw_rate_norm * SENTRY_GIMBAL_YAW_TAR_SPEED_MAX;
     s_command_state.data.pitch_tar_speed = -input->pitch_rate_norm * SENTRY_GIMBAL_PITCH_TAR_SPEED_MAX;
 
@@ -807,24 +945,37 @@ static void gimbal_apply_can_cmd(const app_gimbal_comm_rx_t *rx,
         s_command_state.yaw_tar_angle = lib_rad_norm(rx->angle_shoot.yaw_abs);
         s_command_state.pitch_tar_angle = rx->angle_shoot.pitch_abs;
     }
-    if (!s_command_state.can.fire_override) {
-        if (updated_mask & (APP_GIMBAL_COMM_UPDATE_ANGLE_SHOOT
-                            | APP_GIMBAL_COMM_UPDATE_SPEED_SHOOT)) {
-            s_command_state.data.fire = APP_SENTRY_FIRE_ON;
-        } else if (updated_mask & (APP_GIMBAL_COMM_UPDATE_ANGLE_NO_SHOOT
-                                   | APP_GIMBAL_COMM_UPDATE_SPEED_NO_SHOOT)) {
-            /* 视觉切回不开火帧时立即停拨弹，保持摩擦轮预转以便下一次秒开火。 */
-            s_command_state.data.fire = APP_SENTRY_FIRE_FIR;
-        }
-    }
+    if (!(updated_mask & (APP_GIMBAL_POSE_MASK | APP_GIMBAL_COMM_UPDATE_SHOOT))) return;
+    const uint32_t now = bsp_tim_get_tick_ms();
+    s_launch.adopted_ms = now;
+    const uint8_t seen = rx->pose_seen | (updated_mask & APP_GIMBAL_COMM_UPDATE_SHOOT);
+    s_launch.events |= (uint32_t)(seen >> 1U) << LAUNCH_CMD_SHIFT;
+    uint8_t stop_ack = 0U;
     if (updated_mask & APP_GIMBAL_COMM_UPDATE_SHOOT) {
-        /* 显式发射指令保持有效，直到再次收到 0x129 或退出当前 CAN 模式。 */
+        /* 接管权保持到切源。正反转的许可另按接收时间失效，绝不回落到旧姿态请求。 */
         s_command_state.can.fire_override = 1U;
-        if (rx->shoot.shoot_switch == 0xFFU && rx->shoot.retreat == 0x00U) s_command_state.data.fire = APP_SENTRY_FIRE_ON;
-        else if (rx->shoot.shoot_switch == 0xFFU && rx->shoot.retreat == 0xFFU) s_command_state.data.fire = APP_SENTRY_FIRE_FIR;
-        else if (rx->shoot.shoot_switch == 0x00U && rx->shoot.retreat == 0xFFU) s_command_state.data.fire = APP_SENTRY_FIRE_REVERSE;
-        else s_command_state.data.fire = APP_SENTRY_FIRE_OFF;
+        s_command_state.can.shoot_tick_ms = rx->shoot_tick_ms;
+        const uint8_t sw = rx->shoot.shoot_switch, back = rx->shoot.retreat;
+        if (sw == 0xFFU && back == 0U) s_launch.request = APP_SENTRY_FIRE_ON;
+        else if (sw == 0xFFU && back == 0xFFU) s_launch.request = APP_SENTRY_FIRE_FIR;
+        else if (sw == 0U && back == 0xFFU) s_launch.request = APP_SENTRY_FIRE_REVERSE;
+        else s_launch.request = APP_SENTRY_FIRE_OFF;
+        stop_ack = (sw == back && (sw == 0U || sw == 0xFFU));
+        if (now - rx->shoot_tick_ms >= SENTRY_CAN_SHOOT_TIMEOUT_MS) {
+            launcher_fault(LAUNCH_SHOOT_TIMEOUT);
+            return;
+        }
+    } else if (!s_command_state.can.fire_override) {
+        stop_ack = (updated_mask & (APP_GIMBAL_COMM_UPDATE_ANGLE_NO_SHOOT
+                                  | APP_GIMBAL_COMM_UPDATE_SPEED_NO_SHOOT)) != 0U;
+        s_launch.request = stop_ack ? APP_SENTRY_FIRE_FIR : APP_SENTRY_FIRE_ON;
     }
+    if (rx->pose_mixed && (updated_mask & APP_GIMBAL_POSE_MASK)) {
+        ++s_launch.mixed_count;
+        launcher_fault(LAUNCH_MIXED);
+        return;
+    }
+    launcher_apply_request(now, stop_ack);
 }
 
 static float gimbal_coord_trans(void)
@@ -920,35 +1071,92 @@ static void imu_fusion(void)
             ? s_pitch_ff.bias_lpf.out : acc_y_raw;
         (void)lib_lpf_update(&s_pitch_ff.dynamic_lpf, acc_y_raw - acc_bias, 0.001f);
         s_pitch_ff.current = 0.0f;
-        return;
-    }
-    const float acc_bias = lib_lpf_update(
-        &s_pitch_ff.bias_lpf, acc_y_raw, 0.001f);
-    const float acc_dynamic = acc_y_raw - acc_bias;
-    const float acc_smoothed = lib_lpf_update(
-        &s_pitch_ff.dynamic_lpf, acc_dynamic, 0.001f);
-
-    const float acc_deadband = isfinite(s_pitch_ff.deadband)
-        ? lib_clamp(s_pitch_ff.deadband, 0.0f, 1.0f)
-        : 0.0f;
-    float acc_shaped;
-    if (fabsf(acc_smoothed) <= acc_deadband) {
-        acc_shaped = 0.0f;
     } else {
-        acc_shaped = copysignf(
-            fabsf(acc_smoothed) - acc_deadband,
-            acc_smoothed);
+        const float acc_bias = lib_lpf_update(
+            &s_pitch_ff.bias_lpf, acc_y_raw, 0.001f);
+        const float acc_dynamic = acc_y_raw - acc_bias;
+        const float acc_smoothed = lib_lpf_update(
+            &s_pitch_ff.dynamic_lpf, acc_dynamic, 0.001f);
+
+        const float acc_deadband = isfinite(s_pitch_ff.deadband)
+            ? lib_clamp(s_pitch_ff.deadband, 0.0f, 1.0f)
+            : 0.0f;
+        float acc_shaped;
+        if (fabsf(acc_smoothed) <= acc_deadband) {
+            acc_shaped = 0.0f;
+        } else {
+            acc_shaped = copysignf(
+                fabsf(acc_smoothed) - acc_deadband,
+                acc_smoothed);
+        }
+
+        const float acc_ff_gain = isfinite(s_pitch_ff.gain)
+            ? lib_clamp(s_pitch_ff.gain, -10000.0f, 10000.0f)
+            : 0.0f;
+        const float acc_ff_limit = isfinite(s_pitch_ff.limit)
+            ? lib_clamp(s_pitch_ff.limit, 0.0f, 7000.0f)
+            : 0.0f;
+        s_pitch_ff.current = lib_clamp(
+            acc_ff_gain * acc_shaped,
+            -acc_ff_limit, acc_ff_limit);
     }
 
-    const float acc_ff_gain = isfinite(s_pitch_ff.gain)
-        ? lib_clamp(s_pitch_ff.gain, -10000.0f, 10000.0f)
-        : 0.0f;
-    const float acc_ff_limit = isfinite(s_pitch_ff.limit)
-        ? lib_clamp(s_pitch_ff.limit, 0.0f, 7000.0f)
-        : 0.0f;
-    s_pitch_ff.current = lib_clamp(
-        acc_ff_gain * acc_shaped,
-        -acc_ff_limit, acc_ff_limit);
+    const float acc_x_raw = body_acc.x;
+    if (!isfinite(acc_x_raw)) {
+        s_yaw_lat_ff.current_large = 0.0f;
+        s_yaw_lat_ff.current_small = 0.0f;
+    } else if (s_pitch_ff_mute_ms > 0U) {
+        /* 连发及余震期间冻结慢基线并屏蔽前馈，防止后坐力震动窜入双 Yaw。 */
+        const float lat_bias = s_yaw_lat_ff.bias_lpf.initialized
+            ? s_yaw_lat_ff.bias_lpf.out : acc_x_raw;
+        (void)lib_lpf_update(&s_yaw_lat_ff.dynamic_lpf, acc_x_raw - lat_bias, 0.001f);
+        s_yaw_lat_ff.current_large = 0.0f;
+        s_yaw_lat_ff.current_small = 0.0f;
+    } else {
+        const float lat_bias = lib_lpf_update(
+            &s_yaw_lat_ff.bias_lpf, acc_x_raw, 0.001f);
+        const float lat_dynamic = acc_x_raw - lat_bias;
+        const float lat_smoothed = lib_lpf_update(
+            &s_yaw_lat_ff.dynamic_lpf, lat_dynamic, 0.001f);
+
+        const float lat_deadband = isfinite(g_sentry_yaw_lat_ff_tune.deadband)
+            ? lib_clamp(g_sentry_yaw_lat_ff_tune.deadband, 0.0f, 1.0f)
+            : 0.0f;
+        const float lat_gain_large = isfinite(g_sentry_yaw_lat_ff_tune.gain_large)
+            ? lib_clamp(g_sentry_yaw_lat_ff_tune.gain_large, -30000.0f, 30000.0f)
+            : 0.0f;
+        const float lat_gain_small = isfinite(g_sentry_yaw_lat_ff_tune.gain_small)
+            ? lib_clamp(g_sentry_yaw_lat_ff_tune.gain_small, -15000.0f, 15000.0f)
+            : 0.0f;
+        const float lat_limit_large = isfinite(g_sentry_yaw_lat_ff_tune.limit_large)
+            ? lib_clamp(g_sentry_yaw_lat_ff_tune.limit_large, 0.0f, 12000.0f)
+            : 0.0f;
+        const float lat_limit_small = isfinite(g_sentry_yaw_lat_ff_tune.limit_small)
+            ? lib_clamp(g_sentry_yaw_lat_ff_tune.limit_small, 0.0f, 6000.0f)
+            : 0.0f;
+
+        s_yaw_lat_ff.deadband = lat_deadband;
+        s_yaw_lat_ff.gain_large = lat_gain_large;
+        s_yaw_lat_ff.gain_small = lat_gain_small;
+        s_yaw_lat_ff.limit_large = lat_limit_large;
+        s_yaw_lat_ff.limit_small = lat_limit_small;
+
+        float lat_shaped;
+        if (fabsf(lat_smoothed) <= lat_deadband) {
+            lat_shaped = 0.0f;
+        } else {
+            lat_shaped = copysignf(
+                fabsf(lat_smoothed) - lat_deadband,
+                lat_smoothed);
+        }
+
+        s_yaw_lat_ff.current_large = lib_clamp(
+            lat_gain_large * lat_shaped,
+            -lat_limit_large, lat_limit_large);
+        s_yaw_lat_ff.current_small = lib_clamp(
+            lat_gain_small * lat_shaped,
+            -lat_limit_small, lat_limit_small);
+    }
 
 }
 
@@ -1129,12 +1337,23 @@ static void yaw_pid_control(void)
     } else
 #endif
     {
+        const float yaw_ff_speed = s_command_state.data.yaw_tar_speed;
+        float small_yaw_ff_speed = yaw_ff_speed;
+        if ((small_yaw_cur_angle > SENTRY_GIMBAL_S_YAW_LIMIT - SENTRY_GIMBAL_S_YAW_SOFT_ZONE
+             && small_yaw_ff_speed > 0.0f)
+            || (small_yaw_cur_angle < -SENTRY_GIMBAL_S_YAW_LIMIT + SENTRY_GIMBAL_S_YAW_SOFT_ZONE
+                && small_yaw_ff_speed < 0.0f)) {
+            /* 小 yaw 进入软限位减速区时屏蔽向外速度前馈，大 yaw 继续前馈跟进。 */
+            small_yaw_ff_speed = 0.0f;
+        }
         small_yaw_current = lib_pid_pos_calc(
             &s_pid_yaw_small, small_yaw_tar_angle, yaw_cur_angle,
-            0.0f, 0.0f, small_yaw_ground_speed, 0.001f);
+            0.0f, small_yaw_ff_speed, small_yaw_ground_speed, 0.001f);
         large_yaw_current = lib_pid_pos_calc(
-                &s_pid_yaw_large, large_yaw_tar_angle, yaw_cur_angle,
-                0.0f, 0.0f, large_yaw_ground_speed, 0.001f);
+            &s_pid_yaw_large, large_yaw_tar_angle, yaw_cur_angle,
+            0.0f, yaw_ff_speed, large_yaw_ground_speed, 0.001f);
+        large_yaw_current += s_yaw_lat_ff.current_large;
+        small_yaw_current += s_yaw_lat_ff.current_small;
         s_yaw_lq.raw[0] = large_yaw_current;
         s_yaw_lq.raw[1] = small_yaw_current;
     }
@@ -1442,6 +1661,7 @@ static void launch_control(void)
             -SENTRY_FRICTION_CURRENT_MAX,
             SENTRY_FRICTION_CURRENT_MAX);
         if (friction_update_ready(fric_l_speed, -fric_r_speed)) {
+            s_launch.disc_target = SENTRY_DISC_TAR_SPEED;
             s_motor_state.current[MOTOR_DISC] = (int16_t)lib_pid_ff_calc(
                 &s_pid_disc, SENTRY_DISC_TAR_SPEED,
                 lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_DISC].speed),
@@ -1498,6 +1718,7 @@ static void launch_control(void)
             fric_r_current,
             -SENTRY_FRICTION_CURRENT_MAX,
             SENTRY_FRICTION_CURRENT_MAX);
+        s_launch.disc_target = -SENTRY_DISC_TAR_SPEED;
         s_motor_state.current[MOTOR_DISC] = (int16_t)lib_pid_ff_calc(
             &s_pid_disc, -SENTRY_DISC_TAR_SPEED,
             lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_DISC].speed),
@@ -1549,7 +1770,18 @@ static void launcher_can2_tx(void)
     frame[3] = LIB_LO_BYTE(s_motor_state.current[MOTOR_DISC]);
     frame[4] = LIB_HI_BYTE(s_motor_state.current[MOTOR_FRIC_R]);
     frame[5] = LIB_LO_BYTE(s_motor_state.current[MOTOR_FRIC_R]);
-    (void)bsp_can_tx(&hcan2, SENTRY_CAN_GIMBAL_TX_LAUNCH, frame);
+    if (bsp_can_tx(&hcan2, SENTRY_CAN_GIMBAL_TX_LAUNCH, frame)) {
+        ++s_launch.tx_reject;
+        if (s_launch.tx_consecutive != UINT32_MAX) ++s_launch.tx_consecutive;
+        /* 拒发后丢弃旧命令，后续调度只尝试零帧，直至接受并确认停止。 */
+        launcher_fault(LAUNCH_TX_REJECT);
+    } else {
+        ++s_launch.tx_accept;
+        s_launch.last_accept_ms = bsp_tim_get_tick_ms();
+        s_launch.tx_consecutive = 0U;
+        s_launch.stop_pending = 0U;
+        s_launch.zero_pending = 0U;
+    }
 }
 
 static void gimbal_can1_tx(void)
@@ -1649,12 +1881,61 @@ static void gimbal_vofa_send(void)
         SENTRY_GIMBAL_L_YAW_DIR*s_motor_state.current[MOTOR_YAW_L],
         SENTRY_GIMBAL_S_YAW_DIR*s_motor_state.current[MOTOR_YAW_S],(float)status};
 #else
-#ifndef SENTRY_GIMBAL_VOFA_MODE
-#define SENTRY_GIMBAL_VOFA_MODE 4
-#endif
-    /* VOFA+ JustFloat，200 Hz。0=Pitch 诊断；1=Pitch+VQF；2=双 Yaw；3=摩擦轮；4=综合(Yaw+Pitch+摩擦轮+拨弹盘)。 */
+    /* 115200 8N1，200 Hz 保持 9 通道。序号和相对毫秒按 24 位回绕。 */
     float data[DRV_VOFA_CHANNEL_COUNT] = {0};
-#if SENTRY_GIMBAL_VOFA_MODE == 1
+    ++s_launch.vofa_seq;
+#if SENTRY_GIMBAL_VOFA_MODE >= 5 && SENTRY_GIMBAL_VOFA_MODE <= 7
+    const uint32_t now = bsp_tim_get_tick_ms();
+    data[0] = (float)(s_launch.vofa_seq & 0xFFFFFFU);
+    data[1] = (float)(now & 0xFFFFFFU);
+#if SENTRY_GIMBAL_VOFA_MODE == 7
+    drv_imu_real_t acc = {0}, gyro = {0};
+    if (s_sampling.instance) {
+        drv_imu_get_body_acc(s_sampling.instance, &acc);
+        drv_imu_get_body_gyro(s_sampling.instance, &gyro);
+        data[2] = s_sampling.instance->euler.roll;
+        data[7] = s_sampling.instance->vqf_config.tau_acc;
+    }
+    data[3] = lib_rad_to_deg(pitch_encoder_angle());
+    data[4] = lib_rad_to_deg(s_pose.euler.pitch);
+    data[5] = gyro.z;
+    data[6] = sqrtf(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
+    data[8] = (float)(s_pitch_vofa.events | (s_pitch_ff_mute_ms ? 128U : 0U));
+#else
+    uint32_t status = s_launch.events | ((uint32_t)s_launch.fault << LAUNCH_FAULT_SHIFT)
+        | ((uint32_t)s_chassis_state.input_source << LAUNCH_SOURCE_SHIFT)
+        | ((uint32_t)(s_launch.request & 7U) << LAUNCH_REQUEST_SHIFT);
+    if (s_command_state.can.fire_override) status |= LAUNCH_OVERRIDE;
+    if (s_command_state.scan.is_active) status |= LAUNCH_SCAN;
+    if (s_fric_ready) status |= LAUNCH_READY;
+    if (s_launch.disc_target != 0.0f) status |= LAUNCH_ALLOWED;
+    if (s_chassis_state.emergency_stop) status |= LAUNCH_ESTOP;
+    if (s_launch.fault) status |= LAUNCH_LOCKED;
+    data[2] = (float)status;
+#if SENTRY_GIMBAL_VOFA_MODE == 5
+    const uint32_t pose_age = now - s_command_state.can.pose_tick_ms;
+    const uint32_t shoot_age = now - s_command_state.can.shoot_tick_ms;
+    data[3] = s_command_state.can.pose_is_valid ? (float)(pose_age > 65535U ? 65535U : pose_age) : -1.0f;
+    data[4] = s_command_state.can.fire_override ? (float)(shoot_age > 65535U ? 65535U : shoot_age) : -1.0f;
+    uint32_t ages = 0U;
+    for (unsigned i = 0U; i < 3U; ++i) {
+        const uint32_t age = s_launch.age_ms[i];
+        ages |= (age > 255U ? 255U : age) << (8U * i);
+    }
+    data[5] = (float)ages;
+    data[6] = (float)s_motor_state.current[MOTOR_DISC];
+    data[7] = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_DISC].speed);
+    data[8] = (float)(s_launch.tx_reject & 0xFFFFFFU);
+#else
+    data[3] = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_L].speed);
+    data[4] = -lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_R].speed);
+    data[5] = s_launch.disc_target;
+    data[6] = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_DISC].speed);
+    data[7] = (float)s_motor_state.current[MOTOR_DISC];
+    data[8] = (float)s_motor_state.feedback[MOTOR_DISC].current;
+#endif
+#endif
+#elif SENTRY_GIMBAL_VOFA_MODE == 1
     data[0] = lib_rad_to_deg(s_command_state.pitch_tar_angle);
     data[1] = lib_rad_to_deg(s_pose.euler.pitch);
     data[2] = lib_rad_to_deg(s_command_state.pitch_tar_angle - s_pose.euler.pitch);
@@ -1705,7 +1986,7 @@ static void gimbal_vofa_send(void)
     data[6] = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_L].speed);   // I6: 左摩擦轮转速 (rad/s)
     data[7] = -lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_FRIC_R].speed);  // I7: 右摩擦轮转速 (rad/s)
     data[8] = lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_DISC].speed);     // I8: 拨弹盘转速 (rad/s)
-#else
+#elif SENTRY_GIMBAL_VOFA_MODE == 0
     const float pitch = s_pose.euler.pitch;
     data[0] = lib_rad_to_deg(s_command_state.pitch_tar_angle); // 关节限幅前的目标
     data[1] = lib_rad_to_deg(pitch);                           // 对地反馈
@@ -1717,11 +1998,18 @@ static void gimbal_vofa_send(void)
     data[6] = (float)s_motor_state.current[MOTOR_PITCH];        // 最终电流指令
     data[7] = (float)s_motor_state.feedback[MOTOR_PITCH].current;
     data[8] = lib_rad_to_deg(s_motor_state.pitch_cur_speed);   // 滤波后的关节速度
+#else
+#error "Unsupported SENTRY_GIMBAL_VOFA_MODE"
 #endif
-    if (drv_vofa_port_send(data) == DRV_VOFA_OK) {
+    const drv_vofa_status_t result = drv_vofa_port_send(data);
+    if (result == DRV_VOFA_OK) {
+        s_launch.events = 0U;
         s_pitch_vofa.events = 0U;
         s_pitch_vofa.max_age_ms = 0U;
     } else {
+        if (result == DRV_VOFA_ERR_BUSY) ++s_launch.vofa_busy;
+        else ++s_launch.vofa_error;
+        s_launch.events |= LAUNCH_VOFA_LOST;
         s_pitch_vofa.events |= PITCH_DIAG_TX_FAILED;
     }
     return;

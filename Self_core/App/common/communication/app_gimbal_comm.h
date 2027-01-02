@@ -12,7 +12,7 @@
 #define APP_GIMBAL_CAN_ID_RADAR_SPEED          0x120U  // 雷达/上位机底盘速度指令。
 #define APP_GIMBAL_CAN_ID_SPEED_NO_SHOOT       0x121U  // 无射击云台增量角度指令。
 #define APP_GIMBAL_CAN_ID_SPEED_FEEDBACK       0x122U  // 云台角速度反馈。
-#define APP_GIMBAL_CAN_ID_ANGLE_NO_SHOOT       0x123U  // 绝对角度，不改变发射状态。
+#define APP_GIMBAL_CAN_ID_ANGLE_NO_SHOOT       0x123U  // 绝对角度，未被接管时停拨并预转。
 #define APP_GIMBAL_CAN_ID_ANGLE_FEEDBACK       0x124U  // 云台绝对角度反馈。
 #define APP_GIMBAL_CAN_ID_SPEED_SHOOT          0x125U  // 带射击云台增量角度指令。
 #define APP_GIMBAL_CAN_ID_SHOOT_FEEDBACK       0x126U  // 发射机构状态反馈。
@@ -49,7 +49,7 @@ typedef struct {
 /** 0x129 发射机构控制指令的有效字段。 */
 typedef struct {
     uint8_t shoot_switch; // 摩擦轮和拨弹盘模式：00/FF 组合见通信协议。
-    uint8_t retreat;      // 预留控制字节。
+    uint8_t retreat;      // 反转/预转选择，与 shoot_switch 联合解码。
 } app_gimbal_shoot_cmd_t;
 
 /** 云台板接收并解包后的完整控制数据。 */
@@ -60,6 +60,10 @@ typedef struct {
     app_gimbal_speed_cmd_t speed_shoot;    // 0x125。
     app_gimbal_angle_cmd_t angle_shoot;    // 0x127。
     app_gimbal_shoot_cmd_t shoot;          // 0x129。
+    uint32_t pose_tick_ms, shoot_tick_ms;  // 中断接收时间，不能用控制循环读取时间续期。
+    uint32_t pose_order, shoot_order;      // 共用接收序号，同毫秒内也可区分先后。
+    uint8_t pose_mixed;                    // 本批同时出现增量与绝对姿态。
+    uint8_t pose_seen;                     // 诊断用，本批所有有效姿态 ID 的更新位并集。
 } app_gimbal_comm_rx_t;
 
 /** S2 三挡输入源；遥控器的物理挡位从上到下为 1、3、2。 */
@@ -90,6 +94,10 @@ typedef enum {
     APP_GIMBAL_COMM_UPDATE_SHOOT          = (1U << 5)  // 0x129。
 } app_gimbal_comm_update_t;
 
+#define APP_GIMBAL_INC_MASK (APP_GIMBAL_COMM_UPDATE_SPEED_NO_SHOOT | APP_GIMBAL_COMM_UPDATE_SPEED_SHOOT)
+#define APP_GIMBAL_ABS_MASK (APP_GIMBAL_COMM_UPDATE_ANGLE_NO_SHOOT | APP_GIMBAL_COMM_UPDATE_ANGLE_SHOOT)
+#define APP_GIMBAL_POSE_MASK (APP_GIMBAL_INC_MASK | APP_GIMBAL_ABS_MASK)
+
 /**
  * @brief 初始化云台 CAN 接收缓存并注册协议 ID 的回调。
  */
@@ -97,7 +105,7 @@ void app_gimbal_comm_init(void);
 
 /**
  * @brief  原子读取全部已解包的云台接收数据。
- * @note   0x123/0x127 只返回最后收到的有效绝对角度帧对应的更新位。
+ * @note   四种姿态只返回最后有效帧的更新位，跨组混用另置 pose_mixed。0x129 独立。
  * @param  rx           输出快照。
  * @param  updated_mask 输出本次读取前收到的更新掩码，读取后清零。
  * @return 1 表示成功；任一输出指针为空时返回 0。

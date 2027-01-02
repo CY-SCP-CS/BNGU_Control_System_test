@@ -64,6 +64,12 @@ cmake-build-*/
 /tests/chassis/stubs/*
 !/tests/chassis/stubs/bsp_tim.h
 !/tests/chassis/stubs/main.h
+!/tests/sentry_gimbal/
+/tests/sentry_gimbal/*
+!/tests/sentry_gimbal/stm32f4xx_hal.h
+!/tests/sentry_gimbal/test_launcher.c
+!/tests/sentry_gimbal/run.ps1
+!/tests/sentry_gimbal/decode_vofa.py
 /docs/
 MDK-ARM/BNGU_Control_System_Gimbal/
 

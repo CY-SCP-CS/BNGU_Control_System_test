@@ -64,7 +64,7 @@ typedef struct {
 typedef struct {
     app_sentry_gimbal_motor_feedback_t feedback[GIMBAL_MOTOR_COUNT]; // 控制循环使用的稳定反馈快照。
     app_sentry_gimbal_motor_feedback_t rx[GIMBAL_MOTOR_COUNT]; // CAN 中断写入的反馈缓冲。
-    uint32_t rx_tick_ms[GIMBAL_AXIS_COUNT]; // 三个云台电机最近一次有效反馈时间。
+    uint32_t rx_tick_ms[GIMBAL_MOTOR_COUNT]; // 六路最近一次合法反馈时间。
     uint8_t rx_valid_mask; // 明确区分未收首帧与合法零值。
     int16_t current[GIMBAL_MOTOR_COUNT]; // 本周期电流输出。
     float pitch_cur_speed; // pitch 控制方向的关节角速度，与原始电机转速反向，rad/s。
@@ -97,6 +97,30 @@ typedef struct {
     float current; // 本周期前馈电流指令。
 } app_sentry_gimbal_pitch_ff_t;
 
+/** 双 yaw 横向比力前馈：滤波、参数和输出电流。 */
+typedef struct {
+    lib_lpf_t bias_lpf;     // 横向加速度慢基线滤波，out 单位 g。
+    lib_lpf_t dynamic_lpf;  // 去基线后横向加速度滤波，out 单位 g。
+    float deadband;         // 软死区，g。
+    float gain_large;       // 大 yaw 前馈增益，电流指令/g。
+    float gain_small;       // 小 yaw 前馈增益，电流指令/g。
+    float limit_large;      // 大 yaw 前馈电流指令限幅。
+    float limit_small;      // 小 yaw 前馈电流指令限幅。
+    float current_large;    // 本周期大 yaw 前馈电流指令。
+    float current_small;    // 本周期小 yaw 前馈电流指令。
+} app_sentry_gimbal_yaw_lat_ff_t;
+
+/** 双 yaw 横向比力前馈在线参数；Keil Watch 可直接修改该结构体成员。 */
+typedef struct {
+    float deadband;         // 软死区，g。
+    float gain_large;       // 大 yaw 前馈增益，电流指令/g。
+    float gain_small;       // 小 yaw 前馈增益，电流指令/g。
+    float limit_large;      // 大 yaw 前馈电流指令限幅。
+    float limit_small;      // 小 yaw 前馈电流指令限幅。
+} app_sentry_gimbal_yaw_lat_ff_tune_t;
+
+extern volatile app_sentry_gimbal_yaw_lat_ff_tune_t g_sentry_yaw_lat_ff_tune;
+
 /** 摩擦轮前馈在线参数；Keil Watch 可直接修改该结构体成员。 */
 typedef struct {
     float ff_gain; // 正常速度前馈增益，电流/(rad/s)。
@@ -119,12 +143,40 @@ typedef struct {
         uint8_t fire_override; // 0x129 是否已接管发射状态。
         uint8_t pose_is_valid; // 是否已接收有效 CAN 姿态命令。
         uint32_t pose_tick_ms; // 最近一次有效姿态命令时间，ms。
+        uint32_t shoot_tick_ms; // 0x129 的独立接收时间。
     } can;
     struct {
         uint8_t is_active; // 自动巡扫是否启用。
         uint8_t pitch_increasing; // 0=角度减小，1=角度增大。
     } scan;
 } app_sentry_gimbal_command_state_t;
+
+/* fault 以 0x201、0x202、0x203 顺序占低三位。停拨确认前保留故障。 */
+enum {
+    LAUNCH_RX_L = 1U, LAUNCH_RX_DISC = 2U, LAUNCH_RX_R = 4U,
+    LAUNCH_TX_REJECT = 8U, LAUNCH_POSE_TIMEOUT = 16U,
+    LAUNCH_SHOOT_TIMEOUT = 32U, LAUNCH_MIXED = 64U
+};
+
+/* Mode 5/6 的 I2：当前状态 + 两次成功发送间的事件。总宽度 24 位。 */
+enum {
+    LAUNCH_SOURCE_SHIFT = 0, LAUNCH_REQUEST_SHIFT = 2, LAUNCH_OVERRIDE = 1U << 5,
+    LAUNCH_SCAN = 1U << 6, LAUNCH_READY = 1U << 7, LAUNCH_ALLOWED = 1U << 8,
+    LAUNCH_ESTOP = 1U << 9, LAUNCH_LOCKED = 1U << 10, LAUNCH_CMD_SHIFT = 11,
+    LAUNCH_FAULT_SHIFT = 16, LAUNCH_VOFA_LOST = 1U << 23
+};
+
+typedef struct {
+    uint8_t request;         // 来源请求，command.data.fire 为保护后的模式。
+    uint8_t fault, history;  // 当前闭锁、上电以来原因并集。
+    uint8_t fresh, stop_pending, zero_pending;
+    uint32_t fresh_since_ms, sample_ms;
+    uint32_t age_ms[3];      // 左轮、拨盘、右轮。未见为 UINT32_MAX。
+    uint32_t mixed_count, adopted_ms;
+    uint32_t tx_accept, tx_reject, tx_consecutive, last_accept_ms;
+    uint32_t vofa_seq, vofa_busy, vofa_error, events;
+    float disc_target;       // 经所有保护和到速门控后的目标，rad/s。
+} app_sentry_launcher_state_t;
 
 /** CAN1 底盘角速度反馈及接收新鲜度。 */
 typedef struct {
@@ -179,11 +231,13 @@ typedef struct {
     app_sentry_gimbal_motor_state_t motor;
     app_sentry_gimbal_pose_t pose;
     app_sentry_gimbal_pitch_ff_t pitch_ff;
+    app_sentry_gimbal_yaw_lat_ff_t yaw_lat_ff;
     app_sentry_gimbal_command_state_t command;
     app_sentry_gimbal_chassis_state_t chassis;
     app_sentry_gimbal_chassis_feedback_t chassis_feedback;
     app_sentry_gimbal_startup_t startup;
     app_sentry_gimbal_tx_stats_t chassis_tx;
+    app_sentry_launcher_state_t launcher;
     app_sentry_gimbal_pid_state_t pid;
     app_sentry_yaw_lq_state_t yaw_lq;
 #if SENTRY_YAW_KF_ENABLED
