@@ -67,7 +67,7 @@ static friction_motor_t s_left, s_right;
 volatile launcher_debug_t launcher_debug = {
     .feeder.param = {
         .position_kp = 0.0f,
-        .speed_kp = 1200.0f,
+        .speed_kp = 3200.0f,
         .speed_ki = 400.0f,
         .speed_max_iout = 500.0f,
         .max_speed = 2000.0f,
@@ -78,20 +78,20 @@ volatile launcher_debug_t launcher_debug = {
         .test_speed_rad_s = -3.0f,
     },
     .friction = {
-        .test_speed_rad_s = -500.0f,
+        .test_speed_rad_s = -900.0f,
         .left_param = {
-            .speed_kp = 60.0f,
+            .speed_kp = 80.0f,
             .speed_ki = 0.0f,
             .speed_max_iout = 0.0f,
             .max_current = 16384.0f,
-            .max_speed = 500.0f,
+            .max_speed = 1000.0f,
         },
         .right_param = {
-            .speed_kp = 55.0f,
+            .speed_kp = 75.0f,
             .speed_ki = 0.0f,
             .speed_max_iout = 0.0f,
             .max_current = 16384.0f,
-            .max_speed = 500.0f,
+            .max_speed = 1000.0f,
         },
     },
 };

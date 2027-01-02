@@ -76,10 +76,10 @@ uint8_t joint_motor_config_init(void)
     joint_FL.MIT_kd = 0.0f;
     lib_pid_init(&joint_FL.Height_ctrl,3.0f,0.0f,0.12f,1.0f,
         0.0f,GRAVITY_ARMORED / 4.0f,0.0f,0.0f,110.0f,0.0f);
-    lib_pid_init(&joint_FL.pitch_ctrl,8.0f,0.0f,
-        0.25f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
-    lib_pid_init(&joint_FL.roll_ctrl,6.0f,0.0f,
-        0.20f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
+    lib_pid_init(&joint_FL.pitch_ctrl,15.0f,0.0f,
+        0.25f,0.0f,0.0f,0.0f,0.0f,-110.0f,110.0f,0.0f);
+    lib_pid_init(&joint_FL.roll_ctrl,20.0f,0.0f,
+        0.35f,0.0f,0.0f,0.0f,0.0f,-110.0f,110.0f,0.0f);
 
     if (drv_motor_init_dm(&joint_RL.dm_motor,DRV_MOTOR_DM_MODE_MIT ,DM_JOINT_RL_CAN_ID,
         DM_JOINT_RL_MASTER_ID,DM_JOINT_MOTOR_P_MAX,DM_JOINT_MOTOR_V_MAX,DM_JOINT_MOTOR_T_MAX) != 1U) {
@@ -89,10 +89,10 @@ uint8_t joint_motor_config_init(void)
     joint_RL.MIT_kd = 0.0f;
     lib_pid_init(&joint_RL.Height_ctrl,3.0f,0.0f,0.12f,1.0f,
         0.0f,GRAVITY_ARMORED / 4.0f,0.0f,0.0f,110.0f,0.0f);
-    lib_pid_init(&joint_RL.pitch_ctrl,8.0f,0.0f,
-        0.25f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
-    lib_pid_init(&joint_RL.roll_ctrl,6.0f,0.0f,
-        0.20f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
+    lib_pid_init(&joint_RL.pitch_ctrl,15.0f,0.0f,
+        0.25f,0.0f,0.0f,0.0f,0.0f,-110.0f,110.0f,0.0f);
+    lib_pid_init(&joint_RL.roll_ctrl,20.0f,0.0f,
+        0.35f,0.0f,0.0f,0.0f,0.0f,-110.0f,110.0f,0.0f);
 
     if (drv_motor_init_dm(&joint_FR.dm_motor,DRV_MOTOR_DM_MODE_MIT ,DM_JOINT_FR_CAN_ID,
         DM_JOINT_FR_MASTER_ID,DM_JOINT_MOTOR_P_MAX,DM_JOINT_MOTOR_V_MAX,DM_JOINT_MOTOR_T_MAX) != 1U) {
@@ -102,10 +102,10 @@ uint8_t joint_motor_config_init(void)
     joint_FR.MIT_kd = 0.0f;
     lib_pid_init(&joint_FR.Height_ctrl,3.0f,0.0f,0.12f,1.0f,
         0.0f,GRAVITY_ARMORED / 4.0f,0.0f,0.0f,110.0f,0.0f);
-    lib_pid_init(&joint_FR.pitch_ctrl,8.0f,0.0f,
-        0.25f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
-    lib_pid_init(&joint_FR.roll_ctrl,6.0f,0.0f,
-        0.20f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
+    lib_pid_init(&joint_FR.pitch_ctrl,15.0f,0.0f,
+        0.25f,0.0f,0.0f,0.0f,0.0f,-110.0f,110.0f,0.0f);
+    lib_pid_init(&joint_FR.roll_ctrl,20.0f,0.0f,
+        0.35f,0.0f,0.0f,0.0f,0.0f,-110.0f,110.0f,0.0f);
 
     if (drv_motor_init_dm(&joint_RR.dm_motor,DRV_MOTOR_DM_MODE_MIT ,DM_JOINT_RR_CAN_ID,
         DM_JOINT_RR_MASTER_ID,DM_JOINT_MOTOR_P_MAX,DM_JOINT_MOTOR_V_MAX,DM_JOINT_MOTOR_T_MAX) != 1U) {
@@ -115,10 +115,10 @@ uint8_t joint_motor_config_init(void)
     joint_RR.MIT_kd = 0.0f;
     lib_pid_init(&joint_RR.Height_ctrl,3.0f,0.0f,0.12f,1.0f,
         0.0f,GRAVITY_ARMORED / 4.0f,0.0f,0.0f,110.0f,0.0f);
-    lib_pid_init(&joint_RR.pitch_ctrl,8.0f,0.0f,
-        0.25f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
-    lib_pid_init(&joint_RR.roll_ctrl,6.0f,0.0f,
-        0.20f,0.0f,0.0f,0.0f,0.0f,-15.0f,15.0f,0.0f);
+    lib_pid_init(&joint_RR.pitch_ctrl,15.0f,0.0f,
+        0.25f,0.0f,0.0f,0.0f,0.0f,-110.0f,110.0f,0.0f);
+    lib_pid_init(&joint_RR.roll_ctrl,20.0f,0.0f,
+        0.35f,0.0f,0.0f,0.0f,0.0f,-110.0f,110.0f,0.0f);
     return 1U;
 }
 
@@ -359,6 +359,11 @@ uint8_t joint_motor_height_is_busy(void)
 {
     return (s_height_traj.request != 0U ||s_height_traj.state == JOINT_ACTIVE)
     ? 1U : 0U;
+}
+
+float joint_motor_get_height_ref(void)
+{
+    return s_height_traj.height_ref;
 }
 
 /**

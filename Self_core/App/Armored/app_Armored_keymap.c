@@ -47,7 +47,9 @@ void armored_keymap_dbus_update(const drv_dbus_data_t *dbus, armored_cmd_t *out)
     if (dbus == NULL) {return;}
     out->valid = 1U;
     /* 停止优先于小电脑。全零命令请求两轴零电流，舵机不更新。 */
-    if ((dbus->rc.s2 != DRV_DBUS_SWITCH_MIDDLE && dbus->rc.s2 != DRV_DBUS_SWITCH_DOWN) ||
+    if ((dbus->rc.s1 == DRV_DBUS_SWITCH_UP && dbus->rc.s2 == DRV_DBUS_SWITCH_UP) ||
+        (dbus->rc.s2 != DRV_DBUS_SWITCH_UP && dbus->rc.s2 != DRV_DBUS_SWITCH_MIDDLE &&
+         dbus->rc.s2 != DRV_DBUS_SWITCH_DOWN) ||
         (dbus->rc.s1 != DRV_DBUS_SWITCH_UP && dbus->rc.s1 != DRV_DBUS_SWITCH_MIDDLE &&
          dbus->rc.s1 != DRV_DBUS_SWITCH_DOWN)) {
         return;
@@ -59,7 +61,7 @@ void armored_keymap_dbus_update(const drv_dbus_data_t *dbus, armored_cmd_t *out)
         out->servo.enable = 1U;
         out->servo.pulse1_us = open ? DBUS_SERVO_P1_OPEN_US : DBUS_SERVO_P1_CLOSE_US;
         out->servo.pulse2_us = open ? DBUS_SERVO_P2_OPEN_US : DBUS_SERVO_P2_CLOSE_US;
-    } else {
+    } else if (dbus->rc.s2 != DRV_DBUS_SWITCH_UP) {
         out->launcher.friction_enable = 1U;
         out->launcher.feeder_enable = dbus->rc.s2 == DRV_DBUS_SWITCH_DOWN;
     }

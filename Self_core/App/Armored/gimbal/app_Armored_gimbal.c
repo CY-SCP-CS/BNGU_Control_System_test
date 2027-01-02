@@ -30,7 +30,7 @@
 
 #define PITCH_SOFT_MIN_COUNT        ((float)HERO_PITCH_TOP_COUNT)
 #define PITCH_SOFT_MAX_COUNT        ((float)HERO_PITCH_BOTTOM_COUNT)
-#define YAW_ZERO_COUNT              30141
+#define YAW_ZERO_COUNT              63106
 #define YAW_LIMIT_CDEG              4500.0f  // 相对机械中心 ±45°
 /* 仅用于世界系。默认编码器递增与车体正偏航同向，LK 速度与编码器同向，需实机核对。 */
 #define YAW_ENCODER_SIGN            1.0f
@@ -69,6 +69,7 @@ lib_pid_t s_pitch_pid;
 volatile float pitch_friction_limit = 300.0f;
 static uint32_t s_pitch_assist_frame;
 static float s_pitch_assist;
+armored_pitch_debug_t armored_pitch_debug;
 #if GIMBAL_PITCH_VOFA_ENABLE
 static uint8_t s_pitch_vofa_divider;
 #endif
@@ -263,7 +264,7 @@ static void armored_gimbal_axis_pid_init(void)
                  -2048, 2048, 216.0f);
     /* Pitch 使用编码器正方向的弧度误差，实测速度提供阻尼，直接输出电流。 */
     lib_pid_init(&s_pitch_pid, 22000.0f, 4000.0f, 250.0f,
-                 -3000.0f, 0.0f, 5000.0f, 5000.0f,
+                 1100.0f, 0.0f, 5000.0f, 5000.0f,
                  DRV_MOTOR_GM6020_CURRENT_MIN, DRV_MOTOR_GM6020_CURRENT_MAX, 500.0f);
 }
 
@@ -345,10 +346,8 @@ static uint8_t app_gimbal_pitch_ctrl(float target_count, const drv_motor_data_t 
     s_pitch_pid = step;
 
     /* 使用实测行程衰减朝外的总电流，朝内恢复不受限制。 */
-#if GIMBAL_PITCH_VOFA_ENABLE
     /* 在软限位清空积分前记录本周期积分输出。 */
     const float integral_term = s_pitch_pid.ki * s_pitch_pid.integral;
-#endif
     /* Low-speed breakaway assist shares the I-term budget. No remembered
        direction across reversals, stale samples, motion or guard zones. */
 
@@ -381,6 +380,19 @@ static uint8_t app_gimbal_pitch_ctrl(float target_count, const drv_motor_data_t 
     const uint8_t status = app_gimbal_pitch_send((int16_t)current);
 #if GIMBAL_PITCH_VOFA_ENABLE
     gimbal_pitch_vofa_send(feedback, target_count, integral_term, gravity_cos, s_pitch_assist, (int16_t)current, status);
+#else
+    armored_pitch_debug = (armored_pitch_debug_t){
+        .target_deg = (target_count - HERO_PITCH_CENTER_COUNT) * PITCH_DEG_PER_COUNT,
+        .actual_deg = (actual_count - HERO_PITCH_CENTER_COUNT) * PITCH_DEG_PER_COUNT,
+        .error_deg = err_deg,
+        .cmd_current = (int16_t)current,
+        .feedback_current = feedback->current,
+        .p = step.kp * step.err,
+        .i = integral_term,
+        .d = -step.kd * step.speed_lpf.out,
+        .gravity = lib_clamp(step.kff_g * gravity_cos, -step.max_ff_g, step.max_ff_g),
+        .assist = s_pitch_assist,
+    };
 #endif
     return status;
 }
@@ -412,10 +424,18 @@ uint8_t gimbal_pitch_stop(void)
     s_pitch_assist = 0.0f;
     lib_pid_reset(&s_pitch_pid);
     const uint8_t status = pitch_stop_now();
-#if GIMBAL_PITCH_VOFA_ENABLE
     /* 停止时没有位置目标，仍可观察电机反馈和零电流指令。 */
     const gimbal_feedback_t feedback = gimbal_feedback_snapshot();
+#if GIMBAL_PITCH_VOFA_ENABLE
     gimbal_pitch_vofa_send(feedback.pitch_ready ? &feedback.pitch : NULL, NAN, 0.0f, 0.0f, 0.0f, 0, status);
+#else
+    armored_pitch_debug = (armored_pitch_debug_t){
+        .target_deg = NAN,
+        .actual_deg = feedback.pitch_ready ?
+            ((float)feedback.pitch.angle - HERO_PITCH_CENTER_COUNT) * PITCH_DEG_PER_COUNT : NAN,
+        .error_deg = NAN,
+        .feedback_current = feedback.pitch_ready ? (float)feedback.pitch.current : NAN,
+    };
 #endif
     return status;
 }

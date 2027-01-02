@@ -40,6 +40,9 @@ typedef enum {
 /** 初始化四路关节电机、PID 和 CAN2 反馈回调；调用前须启动 CAN2。 */
 void joint_motor_init(void);
 
+/** 清除高度及姿态轨迹，下次请求从当前反馈重新起步。 */
+void joint_motor_height_traj_init(void);
+
 /** 四个关节均反馈已使能时返回 1，并清除使能请求。 */
 uint8_t joint_motor_is_enabled(void);
 
@@ -52,6 +55,9 @@ float joint_motor_get_height(void);
 
 /** 查询高度及姿态轨迹：1 表示请求待处理或正在执行，0 表示空闲；空闲不代表实际已到位。 */
 uint8_t joint_motor_height_is_busy(void);
+
+/** 读取上一控制周期的高度参考值，单位 mm。 */
+float joint_motor_get_height_ref(void);
 
 /**
  * @brief 请求选中项目同步平滑变化，目标由 VMC 控制接口传入。
