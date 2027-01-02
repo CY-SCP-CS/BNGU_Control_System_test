@@ -155,7 +155,7 @@ typedef struct {
 #define SENTRY_LAUNCHER_RX_TIMEOUT_MS      20U // 发射电机单路反馈有效期，台架起点。
 #define SENTRY_LAUNCHER_RECOVERY_MS        20U // 三路连续新鲜后才接受停拨确认。
 #ifndef SENTRY_GIMBAL_VOFA_MODE
-#define SENTRY_GIMBAL_VOFA_MODE 2 // 0–4 原通道(2=双Yaw+横移)，5 仲裁保护，6 发射输出，7 姿态诊断。
+#define SENTRY_GIMBAL_VOFA_MODE 6 // 0–4 原通道，5 仲裁保护，6 发射输出(拨弹+摩擦)，7 姿态诊断。
 #endif
 
 /* 底盘 CAN2 电机反馈和电流帧。 */
@@ -178,6 +178,22 @@ typedef struct {
 #define SENTRY_CAN_GIMBAL_TX_LAUNCH 0x200U // [左摩擦、拨弹、右摩擦] 电流帧。
 
 #define SENTRY_DISC_TAR_SPEED     400.0f // 拨弹轮目标角速度，rad/s。
+/* 阶段 3C 拨弹盘 M2006 刚度、积分分离与自动防卡弹参数（200 Hz 调度，实测 J≈0.220 LSB·s²/rad、T_d≈7.5~10 ms）。 */
+#define SENTRY_DISC_KP                    40.0f   // 拨弹盘速度环比例增益（落回临界振荡增益 ~46 以下，脱离 14.4 Hz 半波极限环且发间超调不砍死推力）。
+#define SENTRY_DISC_KI                    280.0f  // 拨弹盘速度环积分增益（加快满载积分爬升以贴合 7258 LSB 稳态负载，fc≈28 Hz 处相位滞后仅 2.2°）。
+#define SENTRY_DISC_FF_GAIN               1.0f    // 拨弹盘前馈增益。
+#define SENTRY_DISC_FF_LIMIT              3000.0f // 拨弹盘前馈限幅。
+#define SENTRY_DISC_FF_CURRENT            1000.0f // 拨弹盘正转负载前馈电流（贴合实测空转稳态摩擦 940 LSB，消除空转负积分倒灌）。
+#define SENTRY_DISC_MAX_IOUT              7000.0f // 拨弹盘积分限幅。
+#define SENTRY_DISC_I_SEP_LOW             200.0f  // 拨弹盘全速积分误差上限，rad/s（正常连发 250~400 rad/s 全速积分）。
+#define SENTRY_DISC_I_SEP_HIGH            350.0f  // 拨弹盘停止积分误差下限，rad/s（启转与卡死时不憋积分）。
+#define SENTRY_DISC_JAM_SPEED_THRESHOLD   25.0f   // 卡弹判定转速阈值，rad/s（约目标的 6%）。
+#define SENTRY_DISC_JAM_CURRENT_THRESHOLD 4000.0f // 卡弹判定指令电流阈值，LSB（约 4 A）。
+#define SENTRY_DISC_JAM_STALL_TICKS       30U     // 堵转持续周期数（200 Hz 下 30 = 150 ms，避开 30~50 ms 正常阻力）。
+#define SENTRY_DISC_JAM_REV_SPEED         250.0f  // 防卡弹反转脱困目标角速度，rad/s（80 ms 反转约 32°，~0.7 个弹槽）。
+#define SENTRY_DISC_JAM_REV_FF            2000.0f // 防卡弹反转前馈电流，LSB。
+#define SENTRY_DISC_JAM_REV_TICKS         16U     // 防卡弹反转持续周期数（200 Hz 下 16 = 80 ms）。
+#define SENTRY_DISC_JAM_COOLDOWN_TICKS    20U     // 脱困恢复正转后的冷却周期数（200 Hz 下 20 = 100 ms，留出重加速窗口）。
 #define SENTRY_FRICTION_TAR_SPEED 700.0f // 摩擦轮目标角速度，rad/s。
 #define SENTRY_FRICTION_KP        40.0f  // 摩擦轮速度环比例增益（τ≈31 ms < 45 ms 射频间隔，实测辨识 J≈1.24）。
 #define SENTRY_FRICTION_KI        80.0f  // 摩擦轮速度环积分增益（连发快速补足稳态跌落、停火 <0.7 s 回落 700）。

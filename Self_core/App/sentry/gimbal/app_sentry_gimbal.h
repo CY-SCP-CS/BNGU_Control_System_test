@@ -178,6 +178,14 @@ typedef struct {
     float disc_target;       // 经所有保护和到速门控后的目标，rad/s。
 } app_sentry_launcher_state_t;
 
+/** 拨弹盘自动防卡弹状态；可在 Keil Watch 中查看 jam_count 与计时状态。 */
+typedef struct {
+    uint16_t stall_ticks;    // 连续堵转计数（200 Hz）。
+    uint16_t reverse_ticks;  // 剩余反转脱困计数（200 Hz）。
+    uint16_t cooldown_ticks; // 反转结束后重加速冷却计数（200 Hz）。
+    uint32_t jam_count;      // 上电以来累计触发自动防卡弹次数。
+} app_sentry_gimbal_disc_jam_t;
+
 /** CAN1 底盘角速度反馈及接收新鲜度。 */
 typedef struct {
     float vw_cur_speed; // 底盘当前对地角速度，rad/s。
@@ -238,6 +246,7 @@ typedef struct {
     app_sentry_gimbal_startup_t startup;
     app_sentry_gimbal_tx_stats_t chassis_tx;
     app_sentry_launcher_state_t launcher;
+    app_sentry_gimbal_disc_jam_t disc_jam;
     app_sentry_gimbal_pid_state_t pid;
     app_sentry_yaw_lq_state_t yaw_lq;
 #if SENTRY_YAW_KF_ENABLED

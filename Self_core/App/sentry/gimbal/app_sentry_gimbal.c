@@ -138,6 +138,7 @@ static app_sentry_gimbal_friction_impact_t s_friction_impact[2];
 static uint8_t s_fric_ready;
 static uint16_t s_fric_stop_delay_ticks;
 static app_sentry_launcher_state_t s_launch;
+static app_sentry_gimbal_disc_jam_t s_disc_jam;
 #if SENTRY_YAW_ID_ENABLE
 #include "identification/app_sentry_yaw_experiment.h"
 static const yaw_experiment_context_t s_yaw_experiment_context={
@@ -166,6 +167,7 @@ static void gimbal_debug_publish(void)
     app_sentry_gimbal_debug.startup = s_startup;
     app_sentry_gimbal_debug.chassis_tx = s_chassis_tx_stats;
     app_sentry_gimbal_debug.launcher = s_launch;
+    app_sentry_gimbal_debug.disc_jam = s_disc_jam;
     app_sentry_gimbal_debug.pid.yaw_large = s_pid_yaw_large;
     app_sentry_gimbal_debug.pid.yaw_small = s_pid_yaw_small;
     app_sentry_gimbal_debug.yaw_lq = s_yaw_lq;
@@ -270,6 +272,7 @@ void app_sentry_gimbal_init(drv_imu_t *imu)
     s_sampling.ahrs_tick_ms = 0U;
     s_motor_state.rx_valid_mask = 0U;
     memset(&s_launch, 0, sizeof(s_launch));
+    memset(&s_disc_jam, 0, sizeof(s_disc_jam));
     s_command_state.can.pose_is_valid = 0U;
     s_command_state.scan.is_active = 0U;
     if (imu) {
@@ -536,6 +539,9 @@ void app_sentry_launcher_ctrl_200hz(void)
         s_motor_state.current[MOTOR_DISC] = 0;
         lib_pid_reset(&s_pid_disc);
         s_launch.disc_target = 0.0f;
+        s_disc_jam.stall_ticks = 0U;
+        s_disc_jam.reverse_ticks = 0U;
+        s_disc_jam.cooldown_ticks = 0U;
     }
     launcher_can2_tx();
 
@@ -640,9 +646,14 @@ static void pid_init_all(void)
                                     SENTRY_GIMBAL_I_SEP_LOW_RAD, SENTRY_GIMBAL_I_SEP_HIGH_RAD);
     lib_lpf_init(&s_pid_pitch.speed_lpf, SENTRY_GIMBAL_PITCH_SPEED_LPF_HZ);
     //kp26000.0f ki1000.0f kd900.0f kff_g3800.0f max_ff_g5000.0f
-    /* 拨弹轮前馈增益为 1，电流指令限幅为 ±3000。 */
-    lib_pid_init(&s_pid_disc, 85.0f, 150.0f, 0.0f, 1.0f, 0.0f,
-                 3000.0f, 0.0f, DRV_MOTOR_M2006_CURRENT_MIN, DRV_MOTOR_M2006_CURRENT_MAX, 7000.0f);
+    /* 阶段 3C 拨弹盘速度环：kp=40/ki=280/ff=1000 + 积分分离 [200, 350] rad/s，脱离 14.4 Hz 半波极限环、消除空转负积分倒灌并稳住满载推力。 */
+    lib_pid_init(&s_pid_disc, SENTRY_DISC_KP, SENTRY_DISC_KI, 0.0f,
+                 SENTRY_DISC_FF_GAIN, 0.0f,
+                 SENTRY_DISC_FF_LIMIT, 0.0f,
+                 DRV_MOTOR_M2006_CURRENT_MIN, DRV_MOTOR_M2006_CURRENT_MAX,
+                 SENTRY_DISC_MAX_IOUT);
+    lib_pid_set_integral_separation(&s_pid_disc, 0.0f,
+                                    SENTRY_DISC_I_SEP_LOW, SENTRY_DISC_I_SEP_HIGH);
     lib_pid_init(&s_pid_fric_l, SENTRY_FRICTION_KP, SENTRY_FRICTION_KI, 0.0f,
                  SENTRY_FRICTION_FF_GAIN, 0.0f,
                  SENTRY_FRICTION_FF_LIMIT, 0.0f,
@@ -666,9 +677,17 @@ static void pid_init_all(void)
     lib_lpf_init(&s_yaw_lat_ff.bias_lpf, s_yaw_lat_ff.bias_lpf.cutoff_hz);
     lib_lpf_init(&s_yaw_lat_ff.dynamic_lpf, s_yaw_lat_ff.dynamic_lpf.cutoff_hz);
 }
+static void disc_jam_clear_active(void)
+{
+    s_disc_jam.stall_ticks = 0U;
+    s_disc_jam.reverse_ticks = 0U;
+    s_disc_jam.cooldown_ticks = 0U;
+}
+
 static void launcher_reset(void)
 {
     s_launch.disc_target = 0.0f;
+    disc_jam_clear_active();
     memset(s_friction_impact, 0, sizeof(s_friction_impact));
     s_fric_ready = 0U;
     s_fric_stop_delay_ticks = 0U;
@@ -1629,6 +1648,7 @@ static void launch_control(void)
     {
         memset(s_friction_impact, 0, sizeof(s_friction_impact));
         s_fric_ready = 0U;
+        disc_jam_clear_active();
         s_motor_state.current[MOTOR_DISC] = 0;
         lib_pid_reset(&s_pid_disc);
         if (s_fric_stop_delay_ticks > 0U) {
@@ -1702,12 +1722,43 @@ static void launch_control(void)
             -SENTRY_FRICTION_CURRENT_MAX,
             SENTRY_FRICTION_CURRENT_MAX);
         if (friction_update_ready(fric_l_speed, -fric_r_speed)) {
-            s_launch.disc_target = SENTRY_DISC_TAR_SPEED;
-            s_motor_state.current[MOTOR_DISC] = (int16_t)lib_pid_ff_calc(
-                &s_pid_disc, SENTRY_DISC_TAR_SPEED,
-                lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_DISC].speed),
-                3000.0f, 0.0f, 0.005f);
+            const float disc_speed = lib_rpm_to_rad_s(
+                (float)s_motor_state.feedback[MOTOR_DISC].speed);
+            if (s_disc_jam.reverse_ticks > 0U) {
+                s_launch.disc_target = -SENTRY_DISC_JAM_REV_SPEED;
+                s_motor_state.current[MOTOR_DISC] = (int16_t)lib_pid_ff_calc(
+                    &s_pid_disc, -SENTRY_DISC_JAM_REV_SPEED, disc_speed,
+                    -SENTRY_DISC_JAM_REV_FF, 0.0f, 0.005f);
+                s_disc_jam.reverse_ticks--;
+                if (s_disc_jam.reverse_ticks == 0U) {
+                    lib_pid_reset(&s_pid_disc);
+                    s_disc_jam.cooldown_ticks = SENTRY_DISC_JAM_COOLDOWN_TICKS;
+                }
+            } else {
+                s_launch.disc_target = SENTRY_DISC_TAR_SPEED;
+                const float disc_cmd = lib_clamp(
+                    lib_pid_ff_calc(&s_pid_disc, SENTRY_DISC_TAR_SPEED, disc_speed,
+                                    SENTRY_DISC_FF_CURRENT, 0.0f, 0.005f),
+                    0.0f, DRV_MOTOR_M2006_CURRENT_MAX);
+                s_motor_state.current[MOTOR_DISC] = (int16_t)disc_cmd;
+                if (s_disc_jam.cooldown_ticks > 0U) {
+                    s_disc_jam.cooldown_ticks--;
+                    s_disc_jam.stall_ticks = 0U;
+                } else if (disc_speed < SENTRY_DISC_JAM_SPEED_THRESHOLD
+                           && disc_cmd > SENTRY_DISC_JAM_CURRENT_THRESHOLD) {
+                    s_disc_jam.stall_ticks++;
+                    if (s_disc_jam.stall_ticks >= SENTRY_DISC_JAM_STALL_TICKS) {
+                        s_disc_jam.stall_ticks = 0U;
+                        s_disc_jam.reverse_ticks = SENTRY_DISC_JAM_REV_TICKS;
+                        s_disc_jam.jam_count++;
+                        lib_pid_reset(&s_pid_disc);
+                    }
+                } else {
+                    s_disc_jam.stall_ticks = 0U;
+                }
+            }
         } else {
+            disc_jam_clear_active();
             s_motor_state.current[MOTOR_DISC] = 0;
             lib_pid_reset(&s_pid_disc);
         }
@@ -1717,6 +1768,7 @@ static void launch_control(void)
     case APP_SENTRY_FIRE_FIR:
         memset(s_friction_impact, 0, sizeof(s_friction_impact));
         s_fric_ready = 0U;
+        disc_jam_clear_active();
         if (s_fric_stop_delay_ticks > 0U) {
             s_fric_stop_delay_ticks--;
         }
@@ -1736,6 +1788,7 @@ static void launch_control(void)
     {
         s_fric_ready = 0U;
         s_fric_stop_delay_ticks = 0U;
+        disc_jam_clear_active();
         const float fric_l_speed = lib_rpm_to_rad_s(
             (float)s_motor_state.feedback[MOTOR_FRIC_L].speed);
         const float fric_r_speed = lib_rpm_to_rad_s(
@@ -1763,7 +1816,7 @@ static void launch_control(void)
         s_motor_state.current[MOTOR_DISC] = (int16_t)lib_pid_ff_calc(
             &s_pid_disc, -SENTRY_DISC_TAR_SPEED,
             lib_rpm_to_rad_s((float)s_motor_state.feedback[MOTOR_DISC].speed),
-            -3000.0f, 0.0f, 0.005f);
+            -SENTRY_DISC_FF_CURRENT, 0.0f, 0.005f);
         break;
     }
 
