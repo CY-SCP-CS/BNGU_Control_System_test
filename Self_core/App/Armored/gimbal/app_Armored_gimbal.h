@@ -7,10 +7,19 @@
 
 #include "Config/armored/armored_cfg.h"
 
-/* UART1 JustFloat 只发送一种帧：1 为 Pitch，0 为拨盘和加速轮。 */
+/* UART1 JustFloat：1 为底层 Pitch 调试，0 由 g_ctrl 发送十通道。 */
 #ifndef GIMBAL_PITCH_VOFA_ENABLE
 #define GIMBAL_PITCH_VOFA_ENABLE 0
 #endif
+
+/* 最近一次 Pitch 控制周期的观测值，仅读取，不参与控制。 */
+typedef struct {
+    float target_deg, actual_deg, error_deg;
+    float cmd_current, feedback_current;
+    float p, i, d, gravity, assist;
+} armored_pitch_debug_t;
+
+extern armored_pitch_debug_t armored_pitch_debug;
 
 /* 摄像头 Pitch 实测位置，抬头时编码器读数减小。 */
 #define HERO_PITCH_TOP_COUNT     2211U

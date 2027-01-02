@@ -113,6 +113,7 @@ static void armored_gimbal_pc_control(void)
 
     /* 首次进入视觉控制，保持当前位置 */
     if (!s_ctrl.gimbal.target_initialized) {
+        s_gimbal_cmd.pc = (Armored_pc_cmd_t){0};
         s_ctrl.gimbal.target_yaw_deg = s_feedback.yaw_world_deg;
         s_ctrl.gimbal.target_pitch_deg = s_feedback.pitch_deg;
         s_ctrl.gimbal.target_initialized = 1U;
@@ -276,20 +277,24 @@ static void armored_launcher_control(void)
 }
 
 #if !GIMBAL_PITCH_VOFA_ENABLE
-/* 每 8 ms 发送一帧，每组依次为目标速度、实际速度（rad/s）。 */
-static void armored_launcher_vofa_send(void)
+/* 每 8 ms 发送最近一次 Pitch 控制周期的角度和电流分量。 */
+static void armored_pc_vofa_send(void)
 {
     static uint8_t divider;
     if (++divider < 2U) {return;}
     divider = 0U;
 
     const float data[] = {
-        launcher_debug.feeder.monitor.target_speed,         // CH0 拨盘
-        launcher_debug.feeder.monitor.actual_speed,         // CH1
-        launcher_debug.friction.left_monitor.target_speed,  // CH2 左加速轮
-        launcher_debug.friction.left_monitor.actual_speed,  // CH3
-        launcher_debug.friction.right_monitor.target_speed, // CH4 右加速轮
-        launcher_debug.friction.right_monitor.actual_speed, // CH5
+        armored_pitch_debug.target_deg,       // CH0 限幅后目标角 (°)
+        armored_pitch_debug.actual_deg,       // CH1 实际角度 (°)
+        armored_pitch_debug.error_deg,        // CH2 角度误差 (°)
+        armored_pitch_debug.cmd_current,      // CH3 待发送电流
+        armored_pitch_debug.feedback_current, // CH4 反馈电流
+        armored_pitch_debug.p,                // CH5 P
+        armored_pitch_debug.i,                // CH6 I
+        armored_pitch_debug.d,                // CH7 D
+        armored_pitch_debug.gravity,          // CH8 重力前馈
+        armored_pitch_debug.assist,           // CH9 静摩擦补偿
     };
     (void)drv_vofa_port_send_n(data, sizeof(data) / sizeof(data[0]));
 }
@@ -326,7 +331,7 @@ void app_armored_g_ctrl_1khz(void)
         armored_launcher_control();
         launcher_frame_send_currents();
 #if !GIMBAL_PITCH_VOFA_ENABLE
-        armored_launcher_vofa_send();
+        armored_pc_vofa_send();
 #endif
         break;
     case 2:

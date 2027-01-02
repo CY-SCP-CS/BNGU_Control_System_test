@@ -162,7 +162,8 @@ static uint8_t mecnum_current_send(void)
                 current_a[i] = current[i] * ARMORED_C620_CURRENT_A_PER_LSB;
                 rotor_speed_rad_s[i] = lib_rpm_to_rad_s(speed_rpm[i]);
             }
-            const float scale =armored_wheel_power_limit_step(current_a, rotor_speed_rad_s, 5);
+            //const float scale =armored_wheel_power_limit_step(current_a, rotor_speed_rad_s, 5);
+            float scale=1;
             for (unsigned int i = 0U; i < 4U; ++i) {
                 current[i] = (int16_t)((float)current[i] * scale);
                 current_a[i] = current[i] * ARMORED_C620_CURRENT_A_PER_LSB;

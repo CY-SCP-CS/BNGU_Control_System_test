@@ -31,8 +31,9 @@ typedef enum {
 /** 关节控制模式。 */
 typedef enum {
     JOINT_MODE_VMC = 0,   // VMC 高度及姿态控制
-    JOINT_MODE_POSITION, // 关节位置控制
-    JOINT_MODE_MIT_HOLD,      // MIT 定角支撑
+    JOINT_MODE_MIT,      // MIT 多阶段动作
+    JOINT_MODE_MIT_HOLD, // MIT 定角支撑
+    JOINT_MODE_VMC_HOLD, // VMC 持续站立
 } joint_normal_mode_t;
 
 /** VMC 关节控制子状态。 */
@@ -49,9 +50,12 @@ typedef enum {
     ARMORED_ACTION,
 } armored_behavior_t;
 
-/** NORMAL 下的 MIT 连贯动作。 */
+/** NORMAL 下的 MIT 定角支撑及连贯动作。 */
 typedef enum {
-    NORMAL_MIT_FRONT_LIFT = 0,   // 抬前腿，后腿同步回到 0 rad
+    NORMAL_MIT_WAIT_FEEDBACK = 0, // 等待关节反馈
+    NORMAL_MIT_DAMPING,          // 仅阻尼
+    NORMAL_MIT_HOLD,             // 定角支撑
+    NORMAL_MIT_FRONT_LIFT,       // 抬前腿，后腿同步回到 0 rad
     NORMAL_MIT_FRONT_REAR_FOLD,  // 收前腿和后腿
     NORMAL_MIT_REAR_LIFT,        // 前后腿到最后一步目标
     NORMAL_MIT_DONE,           // 完成后切回 VMC 并恢复正常高度
@@ -97,8 +101,9 @@ typedef struct {
 
 /** NORMAL MIT 三步参数及执行标志；DONE 负责切回 VMC，不对应参数项。 */
 typedef struct {
-    normal_mit_step_config_t steps[NORMAL_MIT_DONE];
+    normal_mit_step_config_t steps[NORMAL_MIT_DONE - NORMAL_MIT_FRONT_LIFT];
     uint8_t step_started;     // 当前步骤的平滑请求是否已成功提交
+    uint8_t return_to_hold;   // 从 VMC 持续站立进入的动作，结束后恢复持续站立
 } normal_mit_control_t;
 
 /* 按键盘的斜坡速度管理 */
@@ -117,12 +122,6 @@ typedef struct {
     uint8_t joint_send_count; // 关节左右交替发送计数
 } armored_scheduler_t;
 
-typedef enum {
-    MIT_HOLD_WAIT_FEEDBACK = 0,
-    MIT_HOLD_DAMPING,
-    MIT_HOLD_POSITION,
-} mit_hold_mode_t;
-
 typedef struct {
     float kp;
     float kd;
@@ -132,7 +131,7 @@ typedef struct {
 static volatile mit_hold_cfg_t s_mit_hold_cfg = {
     .kp = 100.0f,
     .kd = 3.0f,
-    .pos_rad = {-1.0f, 1.0f, 1.0f, -1.0f},
+    .pos_rad = {-0.8f, 0.8f, 0.8f, -0.8f},
 };
 
 #define ARMORED_MIT_HOLD_MOVE_DURATION_S 1.0f
@@ -157,9 +156,8 @@ typedef struct {
     armored_speed_ramp_t speed_ramp; //斜坡速度管理实例
 
 
-    normal_vmc_control_t normal_vmc;
+    normal_vmc_control_t normal_vmc;  //如果是这个模式 记录这个模式的状态
     normal_mit_control_t normal_mit;
-    mit_hold_mode_t mit_hold_mode;
 
     uint32_t idle_time_ms;       // 日常站立的连续空闲时间
     uint32_t state_time_ms;      // 当前正在执行的子状态耗时
@@ -220,24 +218,44 @@ static uint8_t Armored_read_game_controller_data(void)
     return is_valid;
 }
 
+/** 正式和临时入口共用，长按只触发一次。 */
+static uint8_t armored_gamepad_a_pressed(void)
+{
+    static uint8_t a_armed = 0U;
+
+    if (!Armored_read_game_controller_data()) {
+        a_armed = 0U;  // 恢复连接后，先读到松开再允许触发
+        return 0U;
+    }
+
+    if (!game_ctrler.a) {
+        a_armed = 1U;
+        return 0U;
+    }
+
+    const uint8_t pressed = a_armed;
+    a_armed = 0U;
+    return pressed;
+}
+
 static void normal_mit_steps_init(void)
 {
     // 目标角度顺序为 FL、RL、FR、RR，单位 rad。
     s_ctrl.normal_mit = (normal_mit_control_t){
         .steps = {
-            [NORMAL_MIT_FRONT_LIFT] = {
+            [NORMAL_MIT_FRONT_LIFT - NORMAL_MIT_FRONT_LIFT] = {
                 .motor_mask = JOINT_MOTOR_ALL,
                 .target_pos = {-2.2814f, 1.6623f, 2.2868f, -1.6394f},
                 .duration_s = 2.0f,
                 .configured = 1U,
             },
-            [NORMAL_MIT_FRONT_REAR_FOLD] = {
+            [NORMAL_MIT_FRONT_REAR_FOLD - NORMAL_MIT_FRONT_LIFT] = {
                 .motor_mask = JOINT_MOTOR_ALL,
                 .target_pos = {-0.9321f, 0.3511f, 0.9424f, -0.3317f},
                 .duration_s = 1.0f,
                 .configured = 1U,
             },
-            [NORMAL_MIT_REAR_LIFT] = {
+            [NORMAL_MIT_REAR_LIFT - NORMAL_MIT_FRONT_LIFT] = {
                 .motor_mask = JOINT_MOTOR_ALL,
                 .target_pos = {-1.3437f, 1.2751f, 1.3487f, -1.2549f},
                 .duration_s = 1.0f,
@@ -253,19 +271,19 @@ static inline void normal_mit_steps_init2(void)
     // 第二套标定角度按照片顺序配置，关节顺序为 FL、RL、FR、RR，单位 rad(倒车入库版)。
     s_ctrl.normal_mit = (normal_mit_control_t){
         .steps = {
-            [NORMAL_MIT_FRONT_LIFT] = {
+            [NORMAL_MIT_FRONT_LIFT - NORMAL_MIT_FRONT_LIFT] = {
                 .motor_mask = JOINT_MOTOR_ALL,
                 .target_pos = {-2.2814f, 1.6623f, 2.2868f, -1.6394f},
                 .duration_s = 1.0f,
                 .configured = 1U,
             },
-            [NORMAL_MIT_FRONT_REAR_FOLD] = {
+            [NORMAL_MIT_FRONT_REAR_FOLD - NORMAL_MIT_FRONT_LIFT] = {
                 .motor_mask = JOINT_MOTOR_ALL,
                 .target_pos = {-1.2243f, 0.7940f, 1.1912f, -0.7574f},
                 .duration_s = 1.0f,
                 .configured = 1U,
             },
-            [NORMAL_MIT_REAR_LIFT] = {
+            [NORMAL_MIT_REAR_LIFT - NORMAL_MIT_FRONT_LIFT] = {
                 .motor_mask = JOINT_MOTOR_ALL,
                 .target_pos = {-1.4017f, 1.3193f, 1.3769f, -1.2919f},
                 .duration_s = 1.0f,
@@ -289,13 +307,12 @@ void app_armored_ctrl_init(drv_imu_t *imu)
     app_armored_super_cap_init();
     s_ctrl.behavior = ARMORED_NORMAL;
     s_ctrl.normal_mode.joint_mode = JOINT_MODE_MIT_HOLD;
-    s_ctrl.mit_hold_mode = MIT_HOLD_WAIT_FEEDBACK;
     s_ctrl.normal_mode.vmc_state = JOINT_VMC_REST;
-    s_ctrl.normal_mode.mit_state = NORMAL_MIT_FRONT_LIFT;
+    s_ctrl.normal_mode.mit_state = NORMAL_MIT_WAIT_FEEDBACK;
     s_ctrl.target_vx = 0.0f;
     s_ctrl.target_vy = 0.0f;
     s_ctrl.target_wz = 0.0f;
-    s_ctrl.normal_vmc.target_height_mm = 73.5f;
+    s_ctrl.normal_vmc.target_height_mm = 94.75f;
     s_ctrl.normal_vmc.target_pitch_deg = 0.0f;
     s_ctrl.normal_vmc.target_roll_deg = 0.0f;
 
@@ -306,10 +323,38 @@ void app_armored_ctrl_init(drv_imu_t *imu)
 
 void normal_vmc_state_execute(uint8_t count)
 {
+    const bool hold = s_ctrl.normal_mode.joint_mode == JOINT_MODE_VMC_HOLD;
+    if (hold) {
+        // 停机挡保留关节支撑，麦轮停车和手柄动作权限由上层处理。
+        if (!joint_motor_is_enabled() || !s_imu || !s_imu_ready ||
+            !isfinite(s_imu->euler.pitch) || !isfinite(s_imu->euler.roll) ||
+            !isfinite(joint_motor_get_height()) || !isfinite(s_ctrl.normal_vmc.target_height_mm) ||
+            !isfinite(s_ctrl.normal_vmc.target_pitch_deg) || !isfinite(s_ctrl.normal_vmc.target_roll_deg)) {
+            joint_motor_height_traj_init();
+            s_ctrl.normal_mode.vmc_state = JOINT_VMC_REST;
+            joint_motor_zero_torque_ctrl(count);
+            return;
+        }
+
+        if (s_ctrl.normal_mode.vmc_state == JOINT_VMC_LOWERING) {
+            joint_motor_height_traj_init();
+            s_ctrl.normal_mode.vmc_state = JOINT_VMC_REST;
+        }
+
+        // 新高度等当前轨迹结束后再受理，从实测高度平滑过渡。
+        if (s_ctrl.normal_mode.vmc_state != JOINT_VMC_REST &&
+            !joint_motor_height_is_busy() &&
+            s_ctrl.normal_vmc.target_height_mm != joint_motor_get_height_ref() &&
+            joint_motor_height_move_request(JOINT_SMOOTH_HEIGHT, 1.0f)) {
+            s_ctrl.normal_mode.vmc_state = JOINT_VMC_RISING;
+            s_ctrl.state_time_ms = 0U;
+        }
+    }
+
     switch (s_ctrl.normal_mode.vmc_state) {
     case JOINT_VMC_REST:
         joint_motor_zero_torque_ctrl(count);
-        if (s_ctrl.target_vx || s_ctrl.target_vy || s_ctrl.target_wz) {
+        if (hold || s_ctrl.target_vx || s_ctrl.target_vy || s_ctrl.target_wz) {
             if (joint_motor_height_move_request(JOINT_SMOOTH_HEIGHT, 1.0f)) {
                 s_ctrl.normal_mode.vmc_state = JOINT_VMC_RISING;
                 s_ctrl.state_time_ms = 0U;
@@ -318,24 +363,23 @@ void normal_vmc_state_execute(uint8_t count)
         break;
 
     case JOINT_VMC_RISING:
-        if (fabsf(s_ctrl.normal_vmc.target_height_mm - joint_motor_get_height()) <= 5 && !joint_motor_height_is_busy()) {
-            s_ctrl.normal_mode.vmc_state = JOINT_VMC_STANDING;
-            s_ctrl.state_time_ms = 0U;
-            break;
-        }
         joint_motor_vmc_mode_ctrl(count, s_imu->euler.pitch, s_imu->euler.roll,
                                  s_ctrl.normal_vmc.target_height_mm, s_ctrl.normal_vmc.target_pitch_deg,
                                  s_ctrl.normal_vmc.target_roll_deg, GRAVITY_ARMORED);
+        if (fabsf(s_ctrl.normal_vmc.target_height_mm - joint_motor_get_height()) <= 7.0f && !joint_motor_height_is_busy()) {
+            s_ctrl.normal_mode.vmc_state = JOINT_VMC_STANDING;
+            s_ctrl.state_time_ms = 0U;
+        }
         break;
 
     case JOINT_VMC_STANDING:
         joint_motor_vmc_mode_ctrl(count, s_imu->euler.pitch, s_imu->euler.roll,
                                  s_ctrl.normal_vmc.target_height_mm, s_ctrl.normal_vmc.target_pitch_deg,
                                  s_ctrl.normal_vmc.target_roll_deg, GRAVITY_ARMORED);
-        if (s_ctrl.target_vx || s_ctrl.target_vy || s_ctrl.target_wz) {
+        if (hold || s_ctrl.target_vx || s_ctrl.target_vy || s_ctrl.target_wz) {
             s_ctrl.idle_time_ms = 0U;
         }
-        if (s_ctrl.idle_time_ms >= STANDING_TIME_MAX) {
+        if (!hold && s_ctrl.idle_time_ms >= STANDING_TIME_MAX) {
             if (joint_motor_height_move_request(JOINT_SMOOTH_HEIGHT, 1.0f)) {
                 s_ctrl.normal_mode.vmc_state = JOINT_VMC_LOWERING;
                 s_ctrl.state_time_ms = 0U;
@@ -357,43 +401,113 @@ void normal_vmc_state_execute(uint8_t count)
 }
 
 typedef enum {
-    MIT_STEP_SELECT_SEQUENTIAL,
-    MIT_STEP_SELECT_DIRECT
+    MIT_STEP_SELECT_SEQUENTIAL, //顺序切换
+    MIT_STEP_SELECT_DIRECT //指定切换
 } MIT_set_step_mode_t;
 
 static uint8_t normal_mit_set_step(MIT_set_step_mode_t mode, normal_mit_state_t next)
 {
-    if (s_ctrl.normal_mode.joint_mode != JOINT_MODE_POSITION ||
-        joint_motor_MIT_is_busy()) {
-        return 0U;
-    }
+    if (joint_motor_MIT_is_busy()) {return 0U;}
 
     if (mode == MIT_STEP_SELECT_SEQUENTIAL) {
-        const unsigned int current = (unsigned int)s_ctrl.normal_mode.mit_state;
-        if (current >= (unsigned int)NORMAL_MIT_DONE) {
+        const normal_mit_state_t current = s_ctrl.normal_mode.mit_state;
+        if (s_ctrl.normal_mode.joint_mode != JOINT_MODE_MIT || !s_ctrl.normal_mit.step_started ||
+            current < NORMAL_MIT_FRONT_LIFT || current >= NORMAL_MIT_DONE) {
             return 0U;
         }
         next = (normal_mit_state_t)(current + 1U);
     } else if (mode != MIT_STEP_SELECT_DIRECT) {
         return 0U;
-    }
-
-    // DONE 是结束状态，没有对应的 steps[] 配置。
-    const unsigned int index = (unsigned int)next;
-    if (index > (unsigned int)NORMAL_MIT_DONE ||
-        (next != NORMAL_MIT_DONE && !s_ctrl.normal_mit.steps[index].configured)) {
+    } else if (s_ctrl.normal_mode.joint_mode == JOINT_MODE_VMC_HOLD) {
+        if (next != NORMAL_MIT_FRONT_LIFT || s_ctrl.normal_mode.vmc_state != JOINT_VMC_STANDING ||
+            joint_motor_height_is_busy()) {return 0U;}
+    } else if (s_ctrl.normal_mode.joint_mode != JOINT_MODE_MIT &&
+               s_ctrl.normal_mode.joint_mode != JOINT_MODE_MIT_HOLD) {
         return 0U;
     }
 
+    // 只有三个动作状态对应 steps[]，DONE 仅负责切回 VMC。
+    if (next < NORMAL_MIT_FRONT_LIFT || next > NORMAL_MIT_DONE ||
+        (next != NORMAL_MIT_DONE && !s_ctrl.normal_mit.steps[next - NORMAL_MIT_FRONT_LIFT].configured)) {
+        return 0U;
+    }
+
+    if (s_ctrl.normal_mode.joint_mode != JOINT_MODE_MIT) {
+        s_ctrl.normal_mit.return_to_hold = s_ctrl.normal_mode.joint_mode == JOINT_MODE_VMC_HOLD;
+    }
+    s_ctrl.normal_mode.joint_mode = JOINT_MODE_MIT;
     s_ctrl.normal_mode.mit_state = next;
     s_ctrl.normal_mit.step_started = 0U;
     s_ctrl.state_time_ms = 0U;
     return 1U;
 }
 
-void normal_MIT_state_execute(uint8_t count)
+extern dm_joint_motor joint_FL, joint_RL, joint_FR, joint_RR;
+static dm_joint_motor *const s_hold_joints[4] = {&joint_FL, &joint_RL, &joint_FR, &joint_RR};
+
+static void armored_mit_set_gains(float kp, float kd)
 {
-    const normal_mit_state_t state = s_ctrl.normal_mode.mit_state;
+    for (uint8_t i = 0U; i < 4U; ++i) {
+        s_hold_joints[i]->MIT_kp = isfinite(kp) && kp > 0.0f ? kp : 0.0f;
+        s_hold_joints[i]->MIT_kd = isfinite(kd) && kd > 0.0f ? kd : 0.0f;
+    }
+}
+
+/** 正式与临时入口共用 MIT 状态机；定角目标顺序为 FL、RL、FR、RR。 */
+static void normal_MIT_state_execute(uint8_t count, const mit_hold_cfg_t *cfg, float duration_s)
+{
+    armored_mit_set_gains(cfg->kp, cfg->kd);
+    const bool hold = s_ctrl.normal_mode.joint_mode == JOINT_MODE_MIT_HOLD;
+    normal_mit_state_t state = s_ctrl.normal_mode.mit_state;
+    if (!joint_motor_is_enabled()) {
+        // 动作中断时保留步号，恢复后从实际角度重新申请本步。
+        if (hold) {s_ctrl.normal_mode.mit_state = NORMAL_MIT_WAIT_FEEDBACK;}
+        s_ctrl.normal_mit.step_started = 0U;
+        (void)joint_motor_zero_torque_ctrl(count);
+        return;
+    }
+
+    if (hold) {
+        const float *targets = cfg->pos_rad;
+        state = s_hold_joints[0]->MIT_kp > 0.0f ? NORMAL_MIT_HOLD : NORMAL_MIT_DAMPING;
+        if (state != s_ctrl.normal_mode.mit_state) {
+            if (!joint_motor_MIT_mode_enter()) {
+                (void)joint_motor_zero_torque_ctrl(count);
+                return;
+            }
+            s_ctrl.normal_mode.mit_state = state;
+            s_ctrl.normal_mit.step_started = 0U;
+        }
+        if (duration_s == 0.0f) {
+            (void)joint_motor_MIT_mode_ctrl(count, JOINT_MOTOR_ALL,
+                targets[0], targets[1], targets[2], targets[3]);
+            return;
+        }
+
+        joint_motor_id_t mask = 0;
+        if (state == NORMAL_MIT_HOLD && !joint_motor_MIT_is_busy()) {
+            for (uint8_t i = 0U; i < 4U; ++i) {
+                if (isfinite(targets[i]) && targets[i] != s_hold_joints[i]->MIT_target_POS &&
+                    isfinite(s_hold_joints[i]->dm_motor.feedback.POS)) {
+                    mask |= 1U << i;
+                }
+            }
+            if (mask && !joint_motor_MIT_move_request(mask, duration_s)) {
+                mask = 0;
+            }
+        }
+
+        // 忙碌时用空掩码推进已受理的轨迹，结束后再受理最新目标。
+        (void)joint_motor_MIT_mode_ctrl(count, mask, targets[0], targets[1], targets[2], targets[3]);
+        return;
+    }
+
+    // 直接进入多阶段模式时从第一步开始，后续由外部显式切步。
+    if (state < NORMAL_MIT_FRONT_LIFT) {
+        state = NORMAL_MIT_FRONT_LIFT;
+        s_ctrl.normal_mode.mit_state = state;
+        s_ctrl.normal_mit.step_started = 0U;
+    }
     if (state == NORMAL_MIT_DONE && !joint_motor_MIT_is_busy() &&
         s_imu && isfinite(s_imu->euler.pitch) && isfinite(s_imu->euler.roll) &&
         isfinite(joint_motor_get_height()) &&
@@ -405,7 +519,8 @@ void normal_MIT_state_execute(uint8_t count)
         s_ctrl.idle_time_ms = 0U;
         s_ctrl.state_time_ms = 0U;
         s_ctrl.normal_mode.vmc_state = JOINT_VMC_RISING;
-        s_ctrl.normal_mode.joint_mode = JOINT_MODE_VMC;
+        s_ctrl.normal_mode.joint_mode = s_ctrl.normal_mit.return_to_hold ? JOINT_MODE_VMC_HOLD : JOINT_MODE_VMC;
+        s_ctrl.normal_mit.return_to_hold = 0U;
         normal_vmc_state_execute(count);
         return;
     }
@@ -417,10 +532,14 @@ void normal_MIT_state_execute(uint8_t count)
         return;
     }
 
-    const normal_mit_step_config_t *step = &s_ctrl.normal_mit.steps[state];
+    const normal_mit_step_config_t *step = &s_ctrl.normal_mit.steps[state - NORMAL_MIT_FRONT_LIFT];
 
     // 参数已配置且本步尚未启动时，尝试提交一次平滑请求。
     if (!s_ctrl.normal_mit.step_started && step->configured) {
+        if (!joint_motor_MIT_mode_enter()) {
+            (void)joint_motor_zero_torque_ctrl(count);
+            return;
+        }
         if (joint_motor_MIT_move_request(step->motor_mask, step->duration_s)) {
             s_ctrl.normal_mit.step_started = 1U;
             s_ctrl.state_time_ms = 0U;
@@ -642,87 +761,48 @@ static void armored_can1_schedule_1khz(void)
     }
 }
 
-extern dm_joint_motor joint_FL, joint_RL, joint_FR, joint_RR;
-static dm_joint_motor *const s_hold_joints[4] = {&joint_FL, &joint_RL, &joint_FR, &joint_RR};
-
-static void armored_mit_set_gains(float kp, float kd)
-{
-    for (uint8_t i = 0U; i < 4U; ++i) {
-        s_hold_joints[i]->MIT_kp = isfinite(kp) && kp > 0.0f ? kp : 0.0f;
-        s_hold_joints[i]->MIT_kd = isfinite(kd) && kd > 0.0f ? kd : 0.0f;
-    }
-}
-
-/** 正式与临时入口共用的定角轨迹，目标顺序为 FL、RL、FR、RR。 */
-static void armored_mit_hold_step(uint8_t count, const float targets[4], float duration_s)
-{
-    if (duration_s == 0.0f) {
-        (void)joint_motor_MIT_mode_ctrl(count, JOINT_MOTOR_ALL,
-        targets[0], targets[1], targets[2], targets[3]);
-        return;
-    }
-
-    if (!joint_motor_is_enabled()) {
-        s_ctrl.mit_hold_mode = MIT_HOLD_WAIT_FEEDBACK;
-        (void)joint_motor_zero_torque_ctrl(count);
-        return;
-    }
-
-    const mit_hold_mode_t mode = s_hold_joints[0]->MIT_kp > 0.0f
-        ? MIT_HOLD_POSITION : MIT_HOLD_DAMPING;
-    if (mode != s_ctrl.mit_hold_mode) {
-        // 模式变化时用实际角度更新保持点，并清除上一次轨迹。
-        if (!joint_motor_MIT_mode_enter()) {
-            (void)joint_motor_zero_torque_ctrl(count);
-            return;
-        }
-        s_ctrl.mit_hold_mode = mode;
-    }
-
-    joint_motor_id_t mask = 0;
-    if (mode == MIT_HOLD_POSITION && !joint_motor_MIT_is_busy()) {
-        for (uint8_t i = 0U; i < 4U; ++i) {
-            if (isfinite(targets[i]) && targets[i] != s_hold_joints[i]->MIT_target_POS &&
-                isfinite(s_hold_joints[i]->dm_motor.feedback.POS)) {
-                mask |= 1U << i;
-            }
-        }
-        if (mask && !joint_motor_MIT_move_request(mask, duration_s)) {
-            mask = 0;
-        }
-    }
-
-    // 忙碌时用空掩码推进已受理的轨迹，结束后再受理最新目标。
-    (void)joint_motor_MIT_mode_ctrl(count, mask, targets[0], targets[1], targets[2], targets[3]);
-}
-
-/**
- * @brief 每 4 ms 更新四关节 MIT 定角支撑，正常停车时继续保持支撑目标。
- * @param count 关节发送计数，用于左右两侧交替发送。
- */
-static void armored_mit_hold_control(uint8_t count)
-{
-    const mit_hold_cfg_t cfg = s_mit_hold_cfg;
-    armored_mit_set_gains(cfg.kp, cfg.kd);
-    armored_mit_hold_step(count, cfg.pos_rad, ARMORED_MIT_HOLD_MOVE_DURATION_S);
-}
-
 /** 底盘日常模式关节控制 */
 static void armored_joint_control(uint8_t count)
 {
-    if (s_ctrl.normal_mode.joint_mode != JOINT_MODE_MIT_HOLD) {
-        s_ctrl.mit_hold_mode = MIT_HOLD_WAIT_FEEDBACK;
+    // 每拍都读 A 键，忙碌或停止期间的按下不留到下一步。
+    const uint8_t a_pressed = armored_gamepad_a_pressed();
+    const bool enabled = s_cmd.valid && s_cmd.chassis.enable && s_cmd.source != ARMORED_SOURCE_STOP;
+    if (s_ctrl.normal_mode.joint_mode == JOINT_MODE_MIT && !enabled) {
+        // 停机时取消 MIT 动作，持续站立模式从实测姿态平滑恢复支撑。
+        s_ctrl.normal_mit.step_started = 0U;
+        joint_motor_height_traj_init();
+        s_ctrl.normal_mode.vmc_state = JOINT_VMC_REST;
+        s_ctrl.normal_mode.joint_mode = s_ctrl.normal_mit.return_to_hold ? JOINT_MODE_VMC_HOLD : JOINT_MODE_VMC;
+        if (s_ctrl.normal_mit.return_to_hold && joint_motor_height_move_request(JOINT_SMOOTH_ALL, 1.0f)) {
+            s_ctrl.normal_mode.vmc_state = JOINT_VMC_RISING;
+            s_ctrl.state_time_ms = 0U;
+        }
+        s_ctrl.normal_mit.return_to_hold = 0U;
     }
-    switch (s_ctrl.normal_mode.joint_mode) {
-    case JOINT_MODE_MIT_HOLD:
-        armored_mit_hold_control(count);
-        break;
 
-    case JOINT_MODE_POSITION:
-        normal_MIT_state_execute(count);
+    if (a_pressed && enabled && joint_motor_is_enabled() && !joint_motor_MIT_is_busy()) {
+        if (s_ctrl.normal_mode.joint_mode == JOINT_MODE_VMC_HOLD &&
+            s_imu && s_imu_ready && isfinite(s_imu->euler.pitch) && isfinite(s_imu->euler.roll) &&
+            isfinite(joint_motor_get_height()) && s_ctrl.normal_vmc.target_height_mm == joint_motor_get_height_ref()) {
+            (void)normal_mit_set_step(MIT_STEP_SELECT_DIRECT, NORMAL_MIT_FRONT_LIFT);
+        } else if (s_ctrl.normal_mode.joint_mode == JOINT_MODE_MIT) {
+            (void)normal_mit_set_step(MIT_STEP_SELECT_SEQUENTIAL, NORMAL_MIT_DONE);
+        }
+    }
+
+    switch (s_ctrl.normal_mode.joint_mode) {
+    case JOINT_MODE_MIT:
+    case JOINT_MODE_MIT_HOLD: {
+        const mit_hold_cfg_t cfg = s_mit_hold_cfg;
+        normal_MIT_state_execute(count, &cfg, ARMORED_MIT_HOLD_MOVE_DURATION_S);
         break;
+    }
 
     case JOINT_MODE_VMC:
+    case JOINT_MODE_VMC_HOLD:
+        // 中断动作后清除未完成的 MIT 轨迹，反馈无效时留到下一拍重试。
+        if (joint_motor_MIT_is_busy()) {(void)joint_motor_MIT_mode_enter();}
+        s_ctrl.normal_mode.mit_state = NORMAL_MIT_WAIT_FEEDBACK;
         normal_vmc_state_execute(count);
         break;
 
@@ -832,14 +912,11 @@ void app_armored_ctrl_init_temp(drv_imu_t *imu)
     armored_ctrl_temp.wheel_max_iout = MOTOR_DRIVE_FL.pid.max_iout;
     joint_motor_init();
     app_armored_super_cap_init();
-    if (ARMORED_TEMP_MIT_MOVE_DURATION_S == 0.0f) {
-        (void)joint_motor_MIT_mode_enter();
-    }
     s_temp_divider = 0U;
     s_temp_send_count = 0U;
-    s_ctrl.normal_mode.joint_mode = JOINT_MODE_POSITION;
+    s_ctrl.normal_mode.joint_mode = JOINT_MODE_MIT_HOLD;
     normal_mit_steps_init();
-    s_ctrl.mit_hold_mode = MIT_HOLD_WAIT_FEEDBACK;
+    s_ctrl.normal_mode.mit_state = NORMAL_MIT_WAIT_FEEDBACK;
 }
 
 
@@ -967,55 +1044,30 @@ static uint8_t armored_wheel_gamepad_update_temp(void)
     return 1U;
 }
 
-static uint8_t armored_gamepad_a_pressed_temp(void)
-{
-    static uint8_t a_armed = 0U;
-
-    if (!Armored_read_game_controller_data()) {
-        a_armed = 0U;  // 恢复连接后，先读到松开再允许触发
-        return 0U;
-    }
-
-    if (!game_ctrler.a) {
-        a_armed = 1U;
-        return 0U;
-    }
-
-    const uint8_t pressed = a_armed;
-    a_armed = 0U;
-    return pressed;
-}
-
 void app_armored_ctrl_1khz_temp(void)
 {
     armored_ahrs_update(0.001f);
 
     if (++s_temp_divider == ARMORED_TEMP_CTRL_PERIOD_MS) {
-        armored_mit_set_gains(armored_ctrl_temp.joint_kp, armored_ctrl_temp.joint_kd);
-        static uint8_t s_temp_mit_sequence_active = 0U;
-        const uint8_t a_pressed = armored_gamepad_a_pressed_temp();
-
-        if (a_pressed && joint_motor_is_enabled() && !joint_motor_MIT_is_busy() &&
-            (!s_temp_mit_sequence_active || s_ctrl.normal_mit.step_started)) {
-            if (s_temp_mit_sequence_active && s_ctrl.normal_mode.mit_state == NORMAL_MIT_REAR_LIFT) {
-                s_temp_mit_sequence_active = 0U;  // 回到定角 MIT
-            } else if (normal_mit_set_step(
-                           s_temp_mit_sequence_active ? MIT_STEP_SELECT_SEQUENTIAL : MIT_STEP_SELECT_DIRECT,
-                           NORMAL_MIT_FRONT_LIFT)) {
-                s_temp_mit_sequence_active = 1U;
+        const bool hold = s_ctrl.normal_mode.joint_mode == JOINT_MODE_MIT_HOLD;
+        if (armored_gamepad_a_pressed() && joint_motor_is_enabled() && !joint_motor_MIT_is_busy() &&
+            (hold || s_ctrl.normal_mit.step_started)) {
+            if (hold) {
+                (void)normal_mit_set_step(MIT_STEP_SELECT_DIRECT, NORMAL_MIT_FRONT_LIFT);
+            } else if (s_ctrl.normal_mode.mit_state == NORMAL_MIT_REAR_LIFT) {
+                s_ctrl.normal_mode.joint_mode = JOINT_MODE_MIT_HOLD;
+            } else {
+                (void)normal_mit_set_step(MIT_STEP_SELECT_SEQUENTIAL, NORMAL_MIT_DONE);
             }
         }
 
-        const uint8_t count = s_temp_send_count++;  //另一个计数器
-        if (s_temp_mit_sequence_active) {
-            normal_MIT_state_execute(count);
-        } else {
-            const float targets[4] = {
-                armored_ctrl_temp.joint_pos[0], armored_ctrl_temp.joint_pos[1],
-                armored_ctrl_temp.joint_pos[2], armored_ctrl_temp.joint_pos[3],
-            };
-            armored_mit_hold_step(count, targets, ARMORED_TEMP_MIT_MOVE_DURATION_S);
-        }
+        const mit_hold_cfg_t cfg = {
+            .kp = armored_ctrl_temp.joint_kp,
+            .kd = armored_ctrl_temp.joint_kd,
+            .pos_rad = {armored_ctrl_temp.joint_pos[0], armored_ctrl_temp.joint_pos[1],
+                        armored_ctrl_temp.joint_pos[2], armored_ctrl_temp.joint_pos[3]},
+        };
+        normal_MIT_state_execute(s_temp_send_count++, &cfg, ARMORED_TEMP_MIT_MOVE_DURATION_S);
     } else if (s_temp_divider == ARMORED_TEMP_CTRL_PERIOD_MS + ARMORED_TEMP_WHEEL_OFFSET_MS) {
         // 此时已进入下一个关节周期 2 ms，保留这段计数。
         s_temp_divider = ARMORED_TEMP_WHEEL_OFFSET_MS;
